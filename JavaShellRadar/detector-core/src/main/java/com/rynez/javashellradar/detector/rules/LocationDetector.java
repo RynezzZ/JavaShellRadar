@@ -7,6 +7,45 @@ import com.rynez.javashellradar.detector.Evidence;
 import com.rynez.javashellradar.detector.score.RiskScore;
 
 public class LocationDetector implements Detector {
+    private static final int NO_LOCATION_SCORE = 5;
+    private static final int ENTRYPOINT_NO_LOCATION_SCORE = 20;
+
+    private static final String[] RISK_ENTRY_INTERFACES = new String[]{
+            "javax.servlet.Filter",
+            "jakarta.servlet.Filter",
+            "javax.servlet.Servlet",
+            "jakarta.servlet.Servlet",
+            "javax.servlet.ServletRequestListener",
+            "jakarta.servlet.ServletRequestListener",
+            "javax.servlet.ServletContextListener",
+            "jakarta.servlet.ServletContextListener",
+            "javax.servlet.FilterChain",
+            "jakarta.servlet.FilterChain",
+            "org.apache.catalina.Valve",
+            "org.springframework.web.servlet.HandlerInterceptor",
+            "org.springframework.web.servlet.HandlerAdapter",
+            "org.springframework.web.servlet.mvc.Controller",
+            "org.springframework.web.HttpRequestHandler",
+            "org.springframework.web.socket.WebSocketHandler",
+            "org.springframework.web.socket.sockjs.SockJsService",
+            "javax.websocket.Endpoint",
+            "jakarta.websocket.Endpoint",
+            "javax.websocket.MessageHandler",
+            "jakarta.websocket.MessageHandler",
+            "com.caucho.websocket.WebSocketListener",
+            "org.glassfish.grizzly.filterchain.Filter",
+            "org.apache.coyote.UpgradeProtocol",
+            "java.lang.instrument.ClassFileTransformer"
+    };
+
+    private static final String[] RISK_ENTRY_SUPER_CLASSES = new String[]{
+            "javax.servlet.http.HttpServlet",
+            "jakarta.servlet.http.HttpServlet",
+            "javax.websocket.Endpoint",
+            "jakarta.websocket.Endpoint",
+            "com.sun.org.apache.xalan.internal.xsltc.runtime.AbstractTranslet"
+    };
+
     private static final String[] REMOTE_PROTOCOLS = new String[]{
             "http:",
             "https:",
@@ -29,7 +68,13 @@ public class LocationDetector implements Detector {
                 return;
             }
             result.addEvidence(new Evidence(getName(), "location-none",
-                    "Class has no CodeSource location", 5, "location"));
+                    "Class has no CodeSource location", NO_LOCATION_SCORE, "location"));
+            String entryPoint = findRiskEntryPoint(context.getTargetClass());
+            if (entryPoint != null) {
+                result.addEvidence(new Evidence(getName(), "entrypoint-no-location",
+                        "Entry-point class has no CodeSource location: " + entryPoint,
+                        ENTRYPOINT_NO_LOCATION_SCORE, "location.entrypoint"));
+            }
             return;
         }
         String lower = location.toLowerCase();
@@ -41,6 +86,57 @@ public class LocationDetector implements Detector {
                 return;
             }
         }
+    }
+
+    private String findRiskEntryPoint(Class targetClass) {
+        Class current = targetClass;
+        while (current != null && !"java.lang.Object".equals(current.getName())) {
+            Class[] interfaces = current.getInterfaces();
+            for (int i = 0; i < interfaces.length; i++) {
+                String interfaceName = findRiskInterface(interfaces[i]);
+                if (interfaceName != null) {
+                    return interfaceName;
+                }
+            }
+            Class superClass = current.getSuperclass();
+            if (superClass != null && isRiskSuperClass(superClass.getName())) {
+                return superClass.getName();
+            }
+            current = superClass;
+        }
+        return null;
+    }
+
+    private String findRiskInterface(Class interfaceClass) {
+        if (interfaceClass == null) {
+            return null;
+        }
+        String interfaceName = interfaceClass.getName();
+        for (int i = 0; i < RISK_ENTRY_INTERFACES.length; i++) {
+            if (RISK_ENTRY_INTERFACES[i].equals(interfaceName)) {
+                return interfaceName;
+            }
+        }
+        if (interfaceName.endsWith("NioEndpoint.Poller")) {
+            return interfaceName;
+        }
+        Class[] parentInterfaces = interfaceClass.getInterfaces();
+        for (int i = 0; i < parentInterfaces.length; i++) {
+            String riskInterface = findRiskInterface(parentInterfaces[i]);
+            if (riskInterface != null) {
+                return riskInterface;
+            }
+        }
+        return null;
+    }
+
+    private boolean isRiskSuperClass(String className) {
+        for (int i = 0; i < RISK_ENTRY_SUPER_CLASSES.length; i++) {
+            if (RISK_ENTRY_SUPER_CLASSES[i].equals(className)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean isPlatformClass(String className) {
