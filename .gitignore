@@ -1,0 +1,44 @@
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*.iml
+.idea/
+.vscode/
+
+# Java / Maven build outputs
+*.class
+target/
+**/target/
+dependency-reduced-pom.xml
+**/dependency-reduced-pom.xml
+
+# Runtime scan output
+.copagent/
+**/.copagent/
+.javashellradar/
+**/.javashellradar/
+
+# Internal planning and validation notes are kept in local branches only.
+DESIGN.md
+PHASE1_IMPLEMENTATION.md
+conversation-notes.md
+T1test.txt
+T2test.txt
+logs/
+**/logs/
+
+# Packaged/generated artifacts
+*.jar
+*.war
+*.ear
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+
+# Local temp/cache files
+*.tmp
+*.temp
+*.log

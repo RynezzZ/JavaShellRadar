@@ -1,0 +1,209 @@
+package com.rynez.javashellradar.cli;
+
+import com.rynez.javashellradar.cli.common.AnsiLog;
+import com.rynez.javashellradar.cli.utils.*;
+import com.sun.tools.attach.VirtualMachine;
+import com.sun.tools.attach.VirtualMachineDescriptor;
+import org.apache.commons.cli.*;
+
+import java.io.File;
+import java.lang.management.ManagementFactory;
+import java.util.*;
+
+
+public class JavaShellRadar {
+    public static File agent_work_directory = new File(PathUtils.getCurrentDirectory(), ".javashellradar");
+
+    public static void main(String[] args) throws Exception {
+        long pid = -1;
+        String jvm_pid = null;
+        String filterClassName = "[unknown]";
+        String threshold = "30";
+        String bytecodeThreshold = "10";
+        String classBudgetMs = "50";
+        String payloadSweep = "priority";
+        String json = "true";
+        boolean incremental = false;
+        String attach_jar_path = null;
+        String current_jar_path = PathUtils.getCurrentJarPath();
+//        AnsiLog.info("current_jarPth: " + current_jar_path);
+        AnsiLog.info("Java version: "+ JavaVersionUtils.javaVersionStr());
+        HashMap<String, String> version_info = ProjectVersionUtils.get_version_info();
+
+        // add "-Xbootclasspath/a" command line start javashellradar.jar
+        AnsiLog.info("args length: "+args.length);
+
+        List<String> argsList = Arrays.asList(args);
+
+        boolean is_boot_start = argsList.contains("bootstart_flag");
+        boolean is_greater_than_jre9 = argsList.contains("greater_than_jdk9_flag");
+
+        if(is_boot_start || is_greater_than_jre9 ){
+            jvm_pid = args[0];
+            attach_jar_path = args[1];
+            if(args.length >= 3){
+                filterClassName = args[2];
+            }
+            AnsiLog.info("Try to attach process " + jvm_pid + ", please wait a moment ...");
+
+            attach(jvm_pid, attach_jar_path, filterClassName);
+
+            AnsiLog.info("Attach process {} finished .", jvm_pid);
+            AnsiLog.info("Result store in : {}", new File(agent_work_directory, "result.txt"));
+            System.exit(0);
+        }else{
+            try {
+                Options options = new Options();
+                options.addOption("h", "help", false, "print options information");
+                options.addOption("v", "version", false, "print the version of JavaShellRadar");
+                options.addOption("p", "pid", true, "attach jvm process pid");
+                options.addOption("c", "class", true, "class name regex to dump");
+                options.addOption(null, "threshold", true, "minimum score to report, default 30");
+                options.addOption(null, "bytecode-threshold", true, "minimum outlook score to run ASM bytecode detectors, default 10");
+                options.addOption(null, "class-budget-ms", true, "soft scan budget per class in milliseconds, default 50");
+                options.addOption(null, "payload-sweep", true, "payload constant sweep mode: priority or all, default priority");
+                options.addOption(null, "json", true, "write result.json, true or false, default true");
+                options.addOption(null, "incremental", false, "mark result status by comparing .javashellradar/cache.json");
+
+                CommandLineParser parser = new DefaultParser();
+                CommandLine cmdLine = parser.parse(options, args);
+
+                if (cmdLine.hasOption("version")) {
+                    AnsiLog.info("Version   :  " + version_info.get("Project-Version") + "\nBuild Time:  " + version_info.get("Build-Time") + "\n");
+                    System.exit(0);
+                } else if (cmdLine.hasOption("help")) {
+                    new HelpFormatter().printHelp("java -jar javashellradar.jar", options, true);
+                    System.exit(0);
+                }
+                if(cmdLine.hasOption("class")){
+                    filterClassName = cmdLine.getOptionValue("class");
+                }
+                if(cmdLine.hasOption("threshold")){
+                    threshold = cmdLine.getOptionValue("threshold");
+                }
+                if(cmdLine.hasOption("bytecode-threshold")){
+                    bytecodeThreshold = cmdLine.getOptionValue("bytecode-threshold");
+                }
+                if(cmdLine.hasOption("class-budget-ms")){
+                    classBudgetMs = cmdLine.getOptionValue("class-budget-ms");
+                }
+                if(cmdLine.hasOption("payload-sweep")){
+                    payloadSweep = cmdLine.getOptionValue("payload-sweep");
+                }
+                if(cmdLine.hasOption("json")){
+                    json = cmdLine.getOptionValue("json");
+                }
+                if(cmdLine.hasOption("incremental")){
+                    incremental = true;
+                }
+                if (cmdLine.hasOption("pid")) {
+                    String input_pid = cmdLine.getOptionValue("pid");
+                    pid = Long.parseLong(input_pid);
+                    jvm_pid = Long.toString(pid);
+                }
+                else {
+                    AnsiLog.info( AnsiLog.red("Version") + "    : " + AnsiLog.yellow(version_info.get("Project-Version")));
+                    AnsiLog.info(AnsiLog.red("Build Time")+ " : " + AnsiLog.yellow(version_info.get("Build-Time")));
+
+                    // select jvm process pid
+                    try {
+                        pid = ProcessUtils.select(false, -1, null);
+                    } catch (InputMismatchException e) {
+                        AnsiLog.warn("Please input an integer to select pid.");
+                        System.exit(1);
+                    }
+                    if (pid < 0) {
+                        AnsiLog.error("Please select an available pid.");
+                        System.exit(1);
+                    }
+                    jvm_pid = Long.toString(pid);
+                }
+            } catch (Throwable e) {
+                AnsiLog.error("Failed to parse options\n" + e.getMessage());
+                System.exit(0);
+            }
+
+            // create JavaShellRadar agent work directory
+            if(! agent_work_directory.exists()){
+                if(! PathUtils.createDirectory(agent_work_directory)){
+                    AnsiLog.warn("Create directory {} failed, use {}", agent_work_directory.getAbsolutePath(), PathUtils.getTempDirectory().getAbsolutePath());
+                    agent_work_directory = PathUtils.getTempDirectory();
+                }
+            }
+
+            // update attach jar path
+            attach_jar_path = new File(agent_work_directory, "agent.jar").getAbsolutePath();
+
+            // release agent.jar
+            PathUtils.copyResources("/agent.jar", new File(attach_jar_path));
+            // check agent.jar
+            if(! new File(attach_jar_path).exists()){
+                AnsiLog.error("Create agent.jar file [{}] failed !", attach_jar_path);
+                System.exit(1);
+            }
+
+            /*
+             * java <opts> -jar javashellradar.jar <pid> </path/to/agent.jar> <dumpClassName>
+             * */
+            List<String> opts = new ArrayList<String>();
+            opts.add("-jar");
+            opts.add(current_jar_path);
+            opts.add(jvm_pid);
+            opts.add(attach_jar_path);
+            opts.add(buildAgentArgs(filterClassName, threshold, bytecodeThreshold, classBudgetMs, payloadSweep, json, incremental));
+
+            // real start javashellradar.jar process
+            ProcessUtils.startProcess(pid, opts);
+        }
+        System.exit(0);
+    }
+
+    private static String buildAgentArgs(String filterClassName, String threshold, String bytecodeThreshold, String classBudgetMs, String payloadSweep, String json, boolean incremental) {
+        StringBuilder builder = new StringBuilder();
+        builder.append(filterClassName == null ? "[unknown]" : filterClassName);
+        builder.append("|threshold=").append(threshold == null ? "30" : threshold);
+        builder.append("|bytecodeThreshold=").append(bytecodeThreshold == null ? "10" : bytecodeThreshold);
+        builder.append("|classBudgetMs=").append(classBudgetMs == null ? "50" : classBudgetMs);
+        builder.append("|payloadSweep=").append(payloadSweep == null ? "priority" : payloadSweep);
+        builder.append("|json=").append(json == null ? "true" : json);
+        builder.append("|incremental=").append(incremental);
+        return builder.toString();
+    }
+
+
+    public static void attach(String jvm_pid, String agent_jar_path, String filterClass) throws Exception{
+    VirtualMachine virtualMachine = null;
+    VirtualMachineDescriptor virtualMachineDescriptor = null;
+    for (VirtualMachineDescriptor descriptor : VirtualMachine.list()) {
+        String pid = descriptor.id();
+        if (pid.equals(jvm_pid)) {
+            virtualMachineDescriptor = descriptor;
+            break;
+        }
+    }
+    try{
+        if (null == virtualMachineDescriptor) {
+            virtualMachine = VirtualMachine.attach(jvm_pid);
+        } else {
+            virtualMachine = VirtualMachine.attach(virtualMachineDescriptor);
+        }
+        Properties targetSystemProperties = virtualMachine.getSystemProperties();
+        String targetJavaVersion = JavaVersionUtils.javaVersionStr(targetSystemProperties);
+        String currentJavaVersion = JavaVersionUtils.javaVersionStr();
+        if (targetJavaVersion != null && currentJavaVersion != null) {
+            if (!targetJavaVersion.equals(currentJavaVersion)) {
+                AnsiLog.warn("Current VM java version: {} do not match target VM java version: {}, attach may fail.", currentJavaVersion, targetJavaVersion);
+                AnsiLog.warn("Target VM JAVA_HOME is {}, JavaShellRadar JAVA_HOME is {}, try to set the same JAVA_HOME.", targetSystemProperties.getProperty("java.home"), System.getProperty("java.home"));
+            }
+        }
+        virtualMachine.loadAgent(agent_jar_path, filterClass);
+    }catch (Throwable t){
+        t.printStackTrace();
+    } finally {
+        if (null != virtualMachine) {
+            virtualMachine.detach();
+        }
+    }
+}
+
+}
