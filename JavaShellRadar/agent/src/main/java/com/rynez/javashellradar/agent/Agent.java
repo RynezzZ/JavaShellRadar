@@ -30,6 +30,8 @@ import java.io.File;
 import java.lang.instrument.ClassFileTransformer;
 import java.lang.instrument.IllegalClassFormatException;
 import java.lang.instrument.Instrumentation;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.security.MessageDigest;
 import java.security.ProtectionDomain;
 import java.util.ArrayList;
@@ -43,6 +45,8 @@ import java.util.Set;
 
 public class Agent {
     private static final int BYTECODE_BATCH_SIZE = 64;
+    private static final int TRANSFORMER_SCORE = 25;
+    private static final int RETRANSFORMABLE_TRANSFORMER_SCORE = 30;
     public static File agent_work_directory = null;
 
     public static void agentmain(String agentArgs, Instrumentation instrumentation) {
@@ -89,6 +93,13 @@ public class Agent {
         ClassUtils.storeAllLoadedClassesName(allLoadedClassFile, loadedClasses);
         LogUtils.logit("All Loaded Classes Name Store in : " + allLoadedClassFile.getAbsolutePath());
 
+        List<TransformerDescriptor> registeredTransformers = findRegisteredTransformers(ins);
+        Map<Class<?>, List<TransformerDescriptor>> transformersByClass = groupTransformersByClass(registeredTransformers);
+        File transformerFile = new File(new File(agent_work_directory, "logs"), "registeredTransformers.txt");
+        writeRegisteredTransformers(transformerFile, registeredTransformers);
+        LogUtils.logit("Registered transformers      : " + registeredTransformers.size());
+        LogUtils.logit("Registered transformers file : " + transformerFile.getAbsolutePath());
+
         if(name.equals("[unknown]")){
             Map<Class<?>, DetectionContext> contexts = new LinkedHashMap<Class<?>, DetectionContext>();
             List<Class<?>> bytecodeTargets = new ArrayList<Class<?>>();
@@ -98,6 +109,7 @@ public class Agent {
                 }
                 DetectionContext context = DetectionContext.fromClass(clazz);
                 DetectionResult detectionResult = outlookChain.detect(context);
+                addTransformerEvidence(detectionResult, transformersByClass.get(clazz));
                 contexts.put(clazz, context);
                 detectionResults.put(clazz, detectionResult);
                 if(canCaptureBytecode(ins, clazz) && (shouldBytecodeScan(detectionResult, options.bytecodeThreshold) || options.isPayloadSweepAll())){
@@ -131,14 +143,14 @@ public class Agent {
             if(loadedClassesNames.contains(name)){
                 Class<?> clazz = findLoadedClass(loadedClasses, name);
                 if(clazz != null){
-                    DetectionResult detectionResult = scanClass(ins, clazz, outlookChain, bytecodeChain, finalChain, false, options.classBudgetMs);
+                    DetectionResult detectionResult = scanClass(ins, clazz, outlookChain, bytecodeChain, finalChain, transformersByClass, false, options.classBudgetMs);
                     addResult(ins, clazz, detectionResult, resultClasses, detectionResults);
                     ClassUtils.dumpClass(ins, clazz.getName(), false, classLoaderFilterCode(clazz));
                 }
             }else if(name.contains("*")){
                 Set<Class<?>> findClasses = SearchUtils.searchClass(ins, name, true, null);
                 for(Class<?> clazz: findClasses){
-                    DetectionResult detectionResult = scanClass(ins, clazz, outlookChain, bytecodeChain, finalChain, false, options.classBudgetMs);
+                    DetectionResult detectionResult = scanClass(ins, clazz, outlookChain, bytecodeChain, finalChain, transformersByClass, false, options.classBudgetMs);
                     addResult(ins, clazz, detectionResult, resultClasses, detectionResults);
                     ClassUtils.dumpClass(ins, clazz.getName(), false, classLoaderFilterCode(clazz));
                 }
@@ -151,10 +163,11 @@ public class Agent {
         writeResults(resultClasses, detectionResults, cache, options);
     }
 
-    private static DetectionResult scanClass(Instrumentation ins, Class<?> clazz, DetectorChain outlookChain, DetectorChain bytecodeChain, DetectorChain finalChain, boolean defaultScan, long classBudgetMs){
+    private static DetectionResult scanClass(Instrumentation ins, Class<?> clazz, DetectorChain outlookChain, DetectorChain bytecodeChain, DetectorChain finalChain, Map<Class<?>, List<TransformerDescriptor>> transformersByClass, boolean defaultScan, long classBudgetMs){
         long started = System.currentTimeMillis();
         DetectionContext context = DetectionContext.fromClass(clazz);
         DetectionResult result = outlookChain.detect(context);
+        addTransformerEvidence(result, transformersByClass == null ? null : transformersByClass.get(clazz));
         if(shouldBytecodeScan(ins, clazz, result, defaultScan)){
             byte[] bytecode = captureBytecode(ins, clazz);
             context.setBytecode(bytecode);
@@ -171,6 +184,34 @@ public class Agent {
             LogUtils.logit("class scan over budget, name: " + safeClassName(clazz) + ", elapsed(ms): " + elapsed + ", budget(ms): " + classBudgetMs);
         }
         return result;
+    }
+
+    private static void addTransformerEvidence(DetectionResult result, List<TransformerDescriptor> descriptors){
+        if(result == null || descriptors == null || descriptors.isEmpty()){
+            return;
+        }
+        int total = descriptors.size();
+        int retransformable = 0;
+        StringBuilder sources = new StringBuilder();
+        for(int i = 0; i < descriptors.size(); i++){
+            TransformerDescriptor descriptor = descriptors.get(i);
+            if(descriptor.retransformable){
+                retransformable += 1;
+            }
+            if(sources.length() > 0){
+                sources.append(", ");
+            }
+            sources.append(descriptor.managerName);
+        }
+        if(retransformable > 0){
+            result.addEvidence(new Evidence("transformer", "registered-retransformer",
+                    "Class is currently registered as retransformable ClassFileTransformer, count: " + retransformable + "/" + total + ", managers: " + sources,
+                    RETRANSFORMABLE_TRANSFORMER_SCORE, "transformer"));
+        }else{
+            result.addEvidence(new Evidence("transformer", "registered-transformer",
+                    "Class is currently registered as ClassFileTransformer, count: " + total + ", managers: " + sources,
+                    TRANSFORMER_SCORE, "transformer"));
+        }
     }
 
     private static void addResult(Instrumentation ins, Class<?> clazz, DetectionResult detectionResult, List<Class<?>> resultClasses, Map<Class<?>, DetectionResult> detectionResults){
@@ -530,6 +571,180 @@ public class Agent {
             }
         }
         return builder.toString();
+    }
+
+    private static List<TransformerDescriptor> findRegisteredTransformers(Instrumentation ins){
+        List<TransformerDescriptor> descriptors = new ArrayList<TransformerDescriptor>();
+        if(ins == null){
+            return descriptors;
+        }
+        collectTransformers(ins, "mTransformerManager", false, descriptors);
+        collectTransformers(ins, "mRetransfomableTransformerManager", true, descriptors);
+        collectTransformers(ins, "mRetransformableTransformerManager", true, descriptors);
+        return descriptors;
+    }
+
+    private static void collectTransformers(Instrumentation ins, String fieldName, boolean defaultRetransformable, List<TransformerDescriptor> descriptors){
+        try{
+            Field field = findField(ins.getClass(), fieldName);
+            if(field == null){
+                return;
+            }
+            field.setAccessible(true);
+            Object manager = field.get(ins);
+            if(manager == null){
+                return;
+            }
+            boolean retransformable = resolveRetransformable(manager, defaultRetransformable);
+            Object[] transformerInfos = getTransformerInfos(manager);
+            if(transformerInfos == null){
+                return;
+            }
+            for(int i = 0; i < transformerInfos.length; i++){
+                Object transformer = getTransformer(transformerInfos[i]);
+                if(transformer instanceof ClassFileTransformer && !containsTransformer(descriptors, transformer)){
+                    descriptors.add(new TransformerDescriptor((ClassFileTransformer) transformer, retransformable, fieldName, i));
+                }
+            }
+        }catch (Throwable e){
+            LogUtils.logit("read transformer manager failed, field: " + fieldName + ", reason: " + e.getClass().getName() + ": " + e.getMessage());
+        }
+    }
+
+    private static Object[] getTransformerInfos(Object manager) throws Exception {
+        try{
+            Method method = manager.getClass().getDeclaredMethod("getSnapshotTransformerList");
+            method.setAccessible(true);
+            Object value = method.invoke(manager);
+            if(value instanceof Object[]){
+                return (Object[]) value;
+            }
+        }catch (NoSuchMethodException ignored){
+        }
+        Field field = findField(manager.getClass(), "mTransformerList");
+        if(field == null){
+            return null;
+        }
+        field.setAccessible(true);
+        Object value = field.get(manager);
+        if(value instanceof Object[]){
+            return (Object[]) value;
+        }
+        return null;
+    }
+
+    private static Object getTransformer(Object transformerInfo) throws Exception {
+        if(transformerInfo == null){
+            return null;
+        }
+        try{
+            Method method = transformerInfo.getClass().getDeclaredMethod("getTransformer");
+            method.setAccessible(true);
+            return method.invoke(transformerInfo);
+        }catch (NoSuchMethodException ignored){
+        }
+        Field field = findField(transformerInfo.getClass(), "mTransformer");
+        if(field == null){
+            return null;
+        }
+        field.setAccessible(true);
+        return field.get(transformerInfo);
+    }
+
+    private static boolean resolveRetransformable(Object manager, boolean defaultValue){
+        try{
+            Field field = findField(manager.getClass(), "mIsRetransformable");
+            if(field != null){
+                field.setAccessible(true);
+                return field.getBoolean(manager);
+            }
+        }catch (Throwable ignored){
+        }
+        return defaultValue;
+    }
+
+    private static Field findField(Class<?> type, String name){
+        Class<?> current = type;
+        while(current != null){
+            try{
+                return current.getDeclaredField(name);
+            }catch (NoSuchFieldException ignored){
+                current = current.getSuperclass();
+            }
+        }
+        return null;
+    }
+
+    private static boolean containsTransformer(List<TransformerDescriptor> descriptors, Object transformer){
+        for(int i = 0; i < descriptors.size(); i++){
+            if(descriptors.get(i).transformer == transformer){
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Map<Class<?>, List<TransformerDescriptor>> groupTransformersByClass(List<TransformerDescriptor> descriptors){
+        Map<Class<?>, List<TransformerDescriptor>> grouped = new LinkedHashMap<Class<?>, List<TransformerDescriptor>>();
+        if(descriptors == null){
+            return grouped;
+        }
+        for(int i = 0; i < descriptors.size(); i++){
+            TransformerDescriptor descriptor = descriptors.get(i);
+            Class<?> transformerClass = descriptor.getTransformerClass();
+            if(transformerClass == null){
+                continue;
+            }
+            List<TransformerDescriptor> values = grouped.get(transformerClass);
+            if(values == null){
+                values = new ArrayList<TransformerDescriptor>();
+                grouped.put(transformerClass, values);
+            }
+            values.add(descriptor);
+        }
+        return grouped;
+    }
+
+    private static void writeRegisteredTransformers(File file, List<TransformerDescriptor> descriptors){
+        StringBuilder builder = new StringBuilder();
+        builder.append("[*] Format: [index | transformer-class | transformer-hashcode | retransformable | manager | manager-index | classloader | classloader-hashcode | codeSource]\n");
+        if(descriptors == null || descriptors.isEmpty()){
+            builder.append("[empty]\n");
+        }else{
+            for(int i = 0; i < descriptors.size(); i++){
+                TransformerDescriptor descriptor = descriptors.get(i);
+                Class<?> transformerClass = descriptor.getTransformerClass();
+                builder.append(i + 1)
+                        .append(" | ").append(transformerClass == null ? "null" : transformerClass.getName())
+                        .append(" | ").append(Integer.toHexString(System.identityHashCode(descriptor.transformer)))
+                        .append(" | ").append(descriptor.retransformable)
+                        .append(" | ").append(descriptor.managerName)
+                        .append(" | ").append(descriptor.managerIndex)
+                        .append(" | ").append(transformerClass == null ? "" : safeClassLoaderName(transformerClass))
+                        .append(" | ").append(transformerClass == null ? "" : safeClassLoaderHash(transformerClass))
+                        .append(" | ").append(transformerClass == null ? "" : safe(DetectionContext.fromClass(transformerClass).getLocation()))
+                        .append("\n");
+            }
+        }
+        PathUtils.writeTextToFile(file, builder.toString());
+    }
+
+    private static final class TransformerDescriptor {
+        private final ClassFileTransformer transformer;
+        private final boolean retransformable;
+        private final String managerName;
+        private final int managerIndex;
+
+        private TransformerDescriptor(ClassFileTransformer transformer, boolean retransformable, String managerName, int managerIndex) {
+            this.transformer = transformer;
+            this.retransformable = retransformable;
+            this.managerName = managerName;
+            this.managerIndex = managerIndex;
+        }
+
+        private Class<?> getTransformerClass(){
+            return transformer == null ? null : transformer.getClass();
+        }
     }
 
     private static final class AgentOptions {
