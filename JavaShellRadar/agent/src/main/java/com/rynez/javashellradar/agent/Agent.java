@@ -14,6 +14,7 @@ import com.rynez.javashellradar.detector.rules.AccessorDetector;
 import com.rynez.javashellradar.detector.rules.AnnotationDetector;
 import com.rynez.javashellradar.detector.rules.ClassLoaderDetector;
 import com.rynez.javashellradar.detector.rules.ClassNameDetector;
+import com.rynez.javashellradar.detector.rules.CodeSourceVerifierDetector;
 import com.rynez.javashellradar.detector.rules.FieldAccessDetector;
 import com.rynez.javashellradar.detector.rules.InterfaceDetector;
 import com.rynez.javashellradar.detector.rules.InvokeRuleDetector;
@@ -72,6 +73,7 @@ public class Agent {
         Map<Class<?>, DetectionResult> detectionResults = new LinkedHashMap<Class<?>, DetectionResult>();
         DetectorChain outlookChain = buildOutlookDetectorChain();
         DetectorChain bytecodeChain = buildBytecodeDetectorChain();
+        DetectorChain finalChain = buildFinalDetectorChain();
 
         Class<?>[] loadedClasses = ins.getAllLoadedClasses();
         LogUtils.logit("Found All Loaded Classes    : " + loadedClasses.length);
@@ -120,6 +122,7 @@ public class Agent {
                         payloadChain.detect(context, detectionResult);
                     }
                 }
+                finalChain.detect(context, detectionResult);
                 if(shouldReport(detectionResult, options.threshold)){
                     addResult(ins, clazz, detectionResult, resultClasses, detectionResults);
                 }
@@ -128,14 +131,14 @@ public class Agent {
             if(loadedClassesNames.contains(name)){
                 Class<?> clazz = findLoadedClass(loadedClasses, name);
                 if(clazz != null){
-                    DetectionResult detectionResult = scanClass(ins, clazz, outlookChain, bytecodeChain, false, options.classBudgetMs);
+                    DetectionResult detectionResult = scanClass(ins, clazz, outlookChain, bytecodeChain, finalChain, false, options.classBudgetMs);
                     addResult(ins, clazz, detectionResult, resultClasses, detectionResults);
                     ClassUtils.dumpClass(ins, clazz.getName(), false, classLoaderFilterCode(clazz));
                 }
             }else if(name.contains("*")){
                 Set<Class<?>> findClasses = SearchUtils.searchClass(ins, name, true, null);
                 for(Class<?> clazz: findClasses){
-                    DetectionResult detectionResult = scanClass(ins, clazz, outlookChain, bytecodeChain, false, options.classBudgetMs);
+                    DetectionResult detectionResult = scanClass(ins, clazz, outlookChain, bytecodeChain, finalChain, false, options.classBudgetMs);
                     addResult(ins, clazz, detectionResult, resultClasses, detectionResults);
                     ClassUtils.dumpClass(ins, clazz.getName(), false, classLoaderFilterCode(clazz));
                 }
@@ -148,7 +151,7 @@ public class Agent {
         writeResults(resultClasses, detectionResults, cache, options);
     }
 
-    private static DetectionResult scanClass(Instrumentation ins, Class<?> clazz, DetectorChain outlookChain, DetectorChain bytecodeChain, boolean defaultScan, long classBudgetMs){
+    private static DetectionResult scanClass(Instrumentation ins, Class<?> clazz, DetectorChain outlookChain, DetectorChain bytecodeChain, DetectorChain finalChain, boolean defaultScan, long classBudgetMs){
         long started = System.currentTimeMillis();
         DetectionContext context = DetectionContext.fromClass(clazz);
         DetectionResult result = outlookChain.detect(context);
@@ -159,6 +162,9 @@ public class Agent {
                 result.setSha256(sha256(bytecode));
                 bytecodeChain.detect(context, result);
             }
+        }
+        if(finalChain != null){
+            finalChain.detect(context, result);
         }
         long elapsed = System.currentTimeMillis() - started;
         if(classBudgetMs > 0 && elapsed > classBudgetMs){
@@ -241,6 +247,11 @@ public class Agent {
     private static DetectorChain buildPayloadDetectorChain(){
         return new DetectorChain()
                 .addDetector(new PayloadConstantDetector());
+    }
+
+    private static DetectorChain buildFinalDetectorChain(){
+        return new DetectorChain()
+                .addDetector(new CodeSourceVerifierDetector());
     }
 
     private static boolean shouldReport(DetectionResult detectionResult, int threshold){
