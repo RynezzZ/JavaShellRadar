@@ -3,11 +3,20 @@ package com.rynez.javashellradar.agent.utils;
 import java.io.*;
 
 public class PathUtils {
+    private static String currentDirectory = null;
+
+    public static void setCurrentDirectory(String directory){
+        currentDirectory = directory;
+    }
+
     public static String getCurrentJarPath() throws Exception {
         return new File(PathUtils.class.getProtectionDomain().getCodeSource().getLocation().toURI()).getPath();
     }
 
     public static String getCurrentDirectory(){
+        if(currentDirectory != null && currentDirectory.length() > 0){
+            return currentDirectory;
+        }
         try{
             return new File(getCurrentJarPath()).getParent();
         }catch (Exception e){

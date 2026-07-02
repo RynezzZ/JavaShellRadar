@@ -22,7 +22,7 @@ public class ClassNameDetector implements Detector {
             add(result, "nashorn-script", "Class name looks like Nashorn generated script: " + className, RiskScore.MEDIUM);
         } else if (className.startsWith("org.mozilla.javascript.gen.")) {
             add(result, "rhino-script", "Class name looks like Rhino generated script: " + className, RiskScore.MEDIUM);
-        } else if (className.indexOf("$Proxy") >= 0) {
+        } else if (looksLikeJdkProxy(className)) {
             add(result, "dynamic-proxy", "Class name looks like JDK dynamic proxy: " + className, RiskScore.LOW);
         } else if (looksLikeJspClass(className)) {
             add(result, "jsp-class", "Class name looks like generated JSP class: " + className, RiskScore.LOW);
@@ -36,5 +36,23 @@ public class ClassNameDetector implements Detector {
     private boolean looksLikeJspClass(String className) {
         String lower = className.toLowerCase();
         return lower.indexOf("_jsp") >= 0 || lower.indexOf(".jsp.") >= 0 || lower.endsWith("jsp");
+    }
+
+    private boolean looksLikeJdkProxy(String className) {
+        int index = className.lastIndexOf("$Proxy");
+        if (index < 0) {
+            return false;
+        }
+        int numberStart = index + "$Proxy".length();
+        if (numberStart >= className.length()) {
+            return false;
+        }
+        for (int i = numberStart; i < className.length(); i++) {
+            char c = className.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        return true;
     }
 }

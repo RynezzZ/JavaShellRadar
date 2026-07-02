@@ -64,6 +64,8 @@ public class ProcessUtils {
         }
 
         // read choice
+        System.out.print("Please input process number and press RETURN (default 1): ");
+        System.out.flush();
         String line = new Scanner(System.in).nextLine();
         if (line.trim().isEmpty()) {
             // get the first process id

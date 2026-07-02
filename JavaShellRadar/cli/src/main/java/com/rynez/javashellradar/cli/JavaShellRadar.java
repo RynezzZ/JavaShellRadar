@@ -7,6 +7,10 @@ import com.sun.tools.attach.VirtualMachineDescriptor;
 import org.apache.commons.cli.*;
 
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.text.SimpleDateFormat;
 import java.lang.management.ManagementFactory;
 import java.util.*;
 
@@ -44,12 +48,31 @@ public class JavaShellRadar {
             if(args.length >= 3){
                 filterClassName = args[2];
             }
+            File runDirectory = resolveRunDirectory(filterClassName);
+            if(!runDirectory.exists()){
+                PathUtils.createDirectory(runDirectory);
+            }
+            File progressFile = new File(runDirectory, "progress.log");
+            resetFile(progressFile);
+            final boolean[] progressRunning = new boolean[]{true};
+            Thread progressMonitor = startProgressMonitor(progressFile, progressRunning);
             AnsiLog.info("Try to attach process " + jvm_pid + ", please wait a moment ...");
 
-            attach(jvm_pid, attach_jar_path, filterClassName);
+            try{
+                attach(jvm_pid, attach_jar_path, filterClassName);
+            }finally{
+                progressRunning[0] = false;
+                try{
+                    progressMonitor.join(1000L);
+                }catch (InterruptedException ignored){
+                    Thread.currentThread().interrupt();
+                }
+            }
 
             AnsiLog.info("Attach process {} finished .", jvm_pid);
-            AnsiLog.info("Result store in : {}", new File(agent_work_directory, "result.txt"));
+            AnsiLog.info("Scan output directory    : {}", runDirectory);
+            AnsiLog.info("Markdown result store in : {}", new File(runDirectory, "result.md"));
+            AnsiLog.info("Text result store in     : {}", new File(runDirectory, "result.txt"));
             System.exit(0);
         }else{
             try {
@@ -130,6 +153,8 @@ public class JavaShellRadar {
                     agent_work_directory = PathUtils.getTempDirectory();
                 }
             }
+            File runDirectory = createRunDirectory(jvm_pid);
+            AnsiLog.info("Scan output directory: {}", runDirectory.getAbsolutePath());
 
             // update attach jar path
             attach_jar_path = new File(agent_work_directory, "agent.jar").getAbsolutePath();
@@ -150,7 +175,7 @@ public class JavaShellRadar {
             opts.add(current_jar_path);
             opts.add(jvm_pid);
             opts.add(attach_jar_path);
-            opts.add(buildAgentArgs(filterClassName, threshold, bytecodeThreshold, classBudgetMs, payloadSweep, json, incremental));
+            opts.add(buildAgentArgs(filterClassName, threshold, bytecodeThreshold, classBudgetMs, payloadSweep, json, incremental, runDirectory.getAbsolutePath()));
 
             // real start javashellradar.jar process
             ProcessUtils.startProcess(pid, opts);
@@ -158,7 +183,7 @@ public class JavaShellRadar {
         System.exit(0);
     }
 
-    private static String buildAgentArgs(String filterClassName, String threshold, String bytecodeThreshold, String classBudgetMs, String payloadSweep, String json, boolean incremental) {
+    private static String buildAgentArgs(String filterClassName, String threshold, String bytecodeThreshold, String classBudgetMs, String payloadSweep, String json, boolean incremental, String outputDir) {
         StringBuilder builder = new StringBuilder();
         builder.append(filterClassName == null ? "[unknown]" : filterClassName);
         builder.append("|threshold=").append(threshold == null ? "30" : threshold);
@@ -167,7 +192,174 @@ public class JavaShellRadar {
         builder.append("|payloadSweep=").append(payloadSweep == null ? "priority" : payloadSweep);
         builder.append("|json=").append(json == null ? "true" : json);
         builder.append("|incremental=").append(incremental);
+        builder.append("|outputDir=").append(outputDir == null ? "" : outputDir);
         return builder.toString();
+    }
+
+    private static File createRunDirectory(String jvmPid) {
+        String timestamp = new SimpleDateFormat("yyyyMMdd-HHmmss").format(new Date());
+        String processName = sanitizeRunName(findProcessDisplayName(jvmPid));
+        if(processName.length() == 0){
+            processName = "unknown";
+        }
+        if(processName.length() > 60){
+            processName = processName.substring(0, 60);
+        }
+        String random = UUID.randomUUID().toString().replace("-", "").substring(0, 8);
+        File runDirectory = new File(new File(agent_work_directory, "runs"), timestamp + "_pid" + jvmPid + "_" + processName + "_" + random);
+        PathUtils.createDirectory(runDirectory);
+        return runDirectory;
+    }
+
+    private static String findProcessDisplayName(String jvmPid) {
+        try{
+            for (VirtualMachineDescriptor descriptor : VirtualMachine.list()) {
+                if(descriptor.id().equals(jvmPid)){
+                    return descriptor.displayName();
+                }
+            }
+        }catch (Throwable ignored){
+        }
+        return "";
+    }
+
+    private static String sanitizeRunName(String value) {
+        if(value == null){
+            return "";
+        }
+        StringBuilder builder = new StringBuilder();
+        for(int i = 0; i < value.length(); i++){
+            char c = value.charAt(i);
+            if((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'){
+                builder.append(c);
+            }else{
+                builder.append('_');
+            }
+        }
+        String result = builder.toString();
+        while(result.startsWith("_")){
+            result = result.substring(1);
+        }
+        while(result.endsWith("_")){
+            result = result.substring(0, result.length() - 1);
+        }
+        return result;
+    }
+
+    private static File resolveRunDirectory(String agentArgs) {
+        String outputDir = extractAgentOption(agentArgs, "outputDir");
+        if(outputDir != null && outputDir.length() > 0){
+            return new File(outputDir);
+        }
+        return agent_work_directory;
+    }
+
+    private static String extractAgentOption(String agentArgs, String optionName) {
+        if(agentArgs == null || optionName == null){
+            return "";
+        }
+        String[] parts = agentArgs.split("\\|");
+        String prefix = optionName + "=";
+        for(int i = 1; i < parts.length; i++){
+            if(parts[i].startsWith(prefix)){
+                return parts[i].substring(prefix.length());
+            }
+        }
+        return "";
+    }
+
+    private static Thread startProgressMonitor(final File progressFile, final boolean[] running) {
+        Thread thread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                long position = 0L;
+                while (running[0]) {
+                    RandomAccessFile reader = null;
+                    try {
+                        if (progressFile.exists()) {
+                            reader = new RandomAccessFile(progressFile, "r");
+                            if (reader.length() < position) {
+                                position = 0L;
+                            }
+                            reader.seek(position);
+                            String line;
+                            while ((line = reader.readLine()) != null) {
+                                if (line.length() > 0) {
+                                    System.out.println("[SCAN] " + line);
+                                }
+                            }
+                            position = reader.getFilePointer();
+                        }
+                        Thread.sleep(500L);
+                    } catch (Throwable ignored) {
+                        try {
+                            Thread.sleep(500L);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            return;
+                        }
+                    } finally {
+                        if (reader != null) {
+                            try {
+                                reader.close();
+                            } catch (IOException ignored) {
+                            }
+                        }
+                    }
+                }
+                printRemainingProgress(progressFile, position);
+            }
+        }, "javashellradar-progress-monitor");
+        thread.setDaemon(true);
+        thread.start();
+        return thread;
+    }
+
+    private static void printRemainingProgress(File progressFile, long position) {
+        RandomAccessFile reader = null;
+        try {
+            if (!progressFile.exists()) {
+                return;
+            }
+            reader = new RandomAccessFile(progressFile, "r");
+            if (reader.length() < position) {
+                position = 0L;
+            }
+            reader.seek(position);
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.length() > 0) {
+                    System.out.println("[SCAN] " + line);
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (reader != null) {
+                try {
+                    reader.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+    }
+
+    private static void resetFile(File file) {
+        FileOutputStream outputStream = null;
+        try {
+            File parent = file.getParentFile();
+            if (parent != null && !parent.exists()) {
+                parent.mkdirs();
+            }
+            outputStream = new FileOutputStream(file, false);
+        } catch (Throwable ignored) {
+        } finally {
+            if (outputStream != null) {
+                try {
+                    outputStream.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
     }
 
 

@@ -41,6 +41,9 @@ public class CodeSourceVerifierDetector implements Detector {
             return;
         }
         if (verification.status == VerificationStatus.MISSING) {
+            if (isRuntimeGeneratedClassName(className) && !hasRiskyRuntimeShape(result)) {
+                return;
+            }
             result.addEvidence(new Evidence(getName(), "local-class-missing",
                     "CodeSource is local but does not contain matching class entry: " + verification.detail,
                     MISSING_CLASS_SCORE, "codesource.missing"));
@@ -151,6 +154,48 @@ public class CodeSourceVerifierDetector implements Detector {
                 || tags.contains("agent")
                 || tags.contains("tomcat.api")
                 || tags.contains("source");
+    }
+
+    private static boolean hasRiskyRuntimeShape(DetectionResult result) {
+        if (hasStrongRuntimeEvidence(result)) {
+            return true;
+        }
+        Set<String> tags = result.getTags();
+        return tags.contains("interface")
+                || tags.contains("super-class")
+                || tags.contains("transformer");
+    }
+
+    private static boolean isRuntimeGeneratedClassName(String className) {
+        if (className == null) {
+            return false;
+        }
+        return className.indexOf('/') >= 0
+                || className.indexOf("$$Lambda$") >= 0
+                || className.indexOf("$$EnhancerBy") >= 0
+                || className.indexOf("$$FastClassBy") >= 0
+                || className.indexOf("$$SpringCGLIB$$") >= 0
+                || className.indexOf("$ByteBuddy$") >= 0
+                || className.indexOf("$HibernateProxy$") >= 0
+                || looksLikeJdkProxy(className);
+    }
+
+    private static boolean looksLikeJdkProxy(String className) {
+        int index = className.lastIndexOf("$Proxy");
+        if (index < 0) {
+            return false;
+        }
+        int numberStart = index + "$Proxy".length();
+        if (numberStart >= className.length()) {
+            return false;
+        }
+        for (int i = numberStart; i < className.length(); i++) {
+            char c = className.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean isGeneratedJspClass(String className) {

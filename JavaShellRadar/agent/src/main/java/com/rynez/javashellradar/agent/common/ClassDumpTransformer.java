@@ -13,11 +13,8 @@ import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
- *
  * referer https://github.com/alibaba/arthas/blob/master/core/src/main/java/com/taobao/arthas/core/command/klass100/ClassDumpTransformer.java
- *
  */
-
 public class ClassDumpTransformer implements ClassFileTransformer {
     private Set<Class<?>> classesToEnhance;
     private Map<Class<?>, File> dumpResult;
@@ -49,26 +46,27 @@ public class ClassDumpTransformer implements ClassFileTransformer {
 
     private void dumpClassIfNecessary(Class<?> clazz, byte[] data) {
         File dumpClassFile = PathUtils.getStorePath(clazz, true);
-
-        // 将类字节码写入文件
         PathUtils.writeByteArrayToFile(dumpClassFile, data);
         dumpResult.put(clazz, dumpClassFile);
     }
 
     public void dumpJavaIfNecessary(Class<?> clazz, Map<Class<?>, File> classFiles) {
         File dumpJavaFile = PathUtils.getStorePath(clazz, false);
-
-        File classFile = classFiles.get(clazz);
-        String source = Decompiler.decompile(classFile.getAbsolutePath(), null, false);
-        Pattern pattern = Pattern.compile("(?m)^/\\*\\s*\\*/\\s*$" + System.getProperty("line.separator"));
-        if (source != null) {
-            source = pattern.matcher(source).replaceAll("");
-        } else {
-            source = "unknown";
+        String source;
+        try {
+            File classFile = classFiles.get(clazz);
+            source = Decompiler.decompile(classFile.getAbsolutePath(), null, false);
+            Pattern pattern = Pattern.compile("(?m)^/\\*\\s*\\*/\\s*$" + System.getProperty("line.separator"));
+            if (source != null) {
+                source = pattern.matcher(source).replaceAll("");
+            } else {
+                source = "unknown";
+            }
+        } catch (Throwable e) {
+            source = "decompile failed: " + e.getClass().getName() + ": " + e.getMessage();
         }
 
         PathUtils.writeByteArrayToFile(dumpJavaFile, source.getBytes());
         LogUtils.logit("Store java: " + clazz.getName() + " to " + dumpJavaFile.getAbsolutePath());
-
     }
 }
