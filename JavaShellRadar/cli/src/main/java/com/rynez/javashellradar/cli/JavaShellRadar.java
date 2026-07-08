@@ -24,9 +24,11 @@ public class JavaShellRadar {
         String filterClassName = "[unknown]";
         String threshold = "30";
         String bytecodeThreshold = "10";
+        String bytecodeBatchSize = "64";
         String classBudgetMs = "50";
         String payloadSweep = "priority";
         String json = "true";
+        String attachTimeoutSec = "300";
         boolean incremental = false;
         String attach_jar_path = null;
         String current_jar_path = PathUtils.getCurrentJarPath();
@@ -83,10 +85,12 @@ public class JavaShellRadar {
                 options.addOption("c", "class", true, "class name regex to dump");
                 options.addOption(null, "threshold", true, "minimum score to report, default 30");
                 options.addOption(null, "bytecode-threshold", true, "minimum outlook score to run ASM bytecode detectors, default 10");
+                options.addOption(null, "bytecode-batch-size", true, "classes per retransform batch for bytecode capture, default 64");
                 options.addOption(null, "class-budget-ms", true, "soft scan budget per class in milliseconds, default 50");
                 options.addOption(null, "payload-sweep", true, "payload constant sweep mode: priority or all, default priority");
                 options.addOption(null, "json", true, "write result.json, true or false, default true");
                 options.addOption(null, "incremental", false, "mark result status by comparing .javashellradar/cache.json");
+                options.addOption(null, "attach-timeout-sec", true, "attach helper timeout in seconds, default 300, 0 means no timeout");
 
                 CommandLineParser parser = new DefaultParser();
                 CommandLine cmdLine = parser.parse(options, args);
@@ -107,6 +111,9 @@ public class JavaShellRadar {
                 if(cmdLine.hasOption("bytecode-threshold")){
                     bytecodeThreshold = cmdLine.getOptionValue("bytecode-threshold");
                 }
+                if(cmdLine.hasOption("bytecode-batch-size")){
+                    bytecodeBatchSize = cmdLine.getOptionValue("bytecode-batch-size");
+                }
                 if(cmdLine.hasOption("class-budget-ms")){
                     classBudgetMs = cmdLine.getOptionValue("class-budget-ms");
                 }
@@ -115,6 +122,9 @@ public class JavaShellRadar {
                 }
                 if(cmdLine.hasOption("json")){
                     json = cmdLine.getOptionValue("json");
+                }
+                if(cmdLine.hasOption("attach-timeout-sec")){
+                    attachTimeoutSec = cmdLine.getOptionValue("attach-timeout-sec");
                 }
                 if(cmdLine.hasOption("incremental")){
                     incremental = true;
@@ -175,19 +185,32 @@ public class JavaShellRadar {
             opts.add(current_jar_path);
             opts.add(jvm_pid);
             opts.add(attach_jar_path);
-            opts.add(buildAgentArgs(filterClassName, threshold, bytecodeThreshold, classBudgetMs, payloadSweep, json, incremental, runDirectory.getAbsolutePath()));
+            opts.add(buildAgentArgs(filterClassName, threshold, bytecodeThreshold, bytecodeBatchSize, classBudgetMs, payloadSweep, json, incremental, runDirectory.getAbsolutePath()));
 
             // real start javashellradar.jar process
-            ProcessUtils.startProcess(pid, opts);
+            ProcessUtils.startProcess(pid, opts, parseAttachTimeoutMs(attachTimeoutSec));
         }
         System.exit(0);
     }
 
-    private static String buildAgentArgs(String filterClassName, String threshold, String bytecodeThreshold, String classBudgetMs, String payloadSweep, String json, boolean incremental, String outputDir) {
+    private static long parseAttachTimeoutMs(String attachTimeoutSec) {
+        try{
+            long seconds = Long.parseLong(attachTimeoutSec);
+            if(seconds <= 0){
+                return 0L;
+            }
+            return seconds * 1000L;
+        }catch (Throwable ignored){
+            return 300L * 1000L;
+        }
+    }
+
+    private static String buildAgentArgs(String filterClassName, String threshold, String bytecodeThreshold, String bytecodeBatchSize, String classBudgetMs, String payloadSweep, String json, boolean incremental, String outputDir) {
         StringBuilder builder = new StringBuilder();
         builder.append(filterClassName == null ? "[unknown]" : filterClassName);
         builder.append("|threshold=").append(threshold == null ? "30" : threshold);
         builder.append("|bytecodeThreshold=").append(bytecodeThreshold == null ? "10" : bytecodeThreshold);
+        builder.append("|bytecodeBatchSize=").append(bytecodeBatchSize == null ? "64" : bytecodeBatchSize);
         builder.append("|classBudgetMs=").append(classBudgetMs == null ? "50" : classBudgetMs);
         builder.append("|payloadSweep=").append(payloadSweep == null ? "priority" : payloadSweep);
         builder.append("|json=").append(json == null ? "true" : json);

@@ -17,6 +17,8 @@ import java.util.*;
 
 public class ProcessUtils {
     private static String FOUND_JAVA_HOME = null;
+    private static final long ATTACH_PROCESS_TIMEOUT_MS = 5 * 60 * 1000L;
+    private static final long ATTACH_MONITOR_INTERVAL_MS = 1000L;
 
     @SuppressWarnings("resource")
     public static long select(boolean v, long telnetPortPid, String select) throws InputMismatchException {
@@ -309,6 +311,10 @@ public class ProcessUtils {
     }
 
     public static void startProcess(long targetPid, List<String> attachArgs) {
+        startProcess(targetPid, attachArgs, ATTACH_PROCESS_TIMEOUT_MS);
+    }
+
+    public static void startProcess(long targetPid, List<String> attachArgs, long attachTimeoutMs) {
         // find java/java.exe, then try to find tools.jar
         String javaHome = findJavaHome();
 
@@ -346,6 +352,12 @@ public class ProcessUtils {
 
         try {
             final Process proc = pb.start();
+            Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    destroyQuietly(proc);
+                }
+            }, "javashellradar-attach-shutdown"));
             Thread redirectStdout = new Thread(new Runnable() {
                 @Override
                 public void run() {
@@ -357,7 +369,7 @@ public class ProcessUtils {
                     }
 
                 }
-            });
+            }, "javashellradar-attach-stdout");
 
             Thread redirectStderr = new Thread(new Runnable() {
                 @Override
@@ -370,19 +382,79 @@ public class ProcessUtils {
                     }
 
                 }
-            });
+            }, "javashellradar-attach-stderr");
+            redirectStdout.setDaemon(true);
+            redirectStderr.setDaemon(true);
             redirectStdout.start();
             redirectStderr.start();
-            redirectStdout.join();
-            redirectStderr.join();
 
-            int exitValue = proc.exitValue();
+            long started = System.currentTimeMillis();
+            while(isProcessRunning(proc)){
+                if(targetPid > 0 && !isJavaProcessAlive(targetPid)){
+                    AnsiLog.warn("Target java process " + targetPid + " is not alive, terminate attach process.");
+                    destroyQuietly(proc);
+                    break;
+                }
+                if(attachTimeoutMs > 0 && System.currentTimeMillis() - started > attachTimeoutMs){
+                    AnsiLog.warn("Attach process timeout after " + attachTimeoutMs + " ms, terminate attach process. targetPid: " + targetPid);
+                    destroyQuietly(proc);
+                    break;
+                }
+                try {
+                    Thread.sleep(ATTACH_MONITOR_INTERVAL_MS);
+                } catch (InterruptedException e) {
+                    destroyQuietly(proc);
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+
+            redirectStdout.join(1000L);
+            redirectStderr.join(1000L);
+
+            int exitValue = exitValueOf(proc);
             if (exitValue != 0) {
                 AnsiLog.error("attach fail, targetPid: " + targetPid);
                 System.exit(1);
             }
         } catch (Throwable e) {
-            // ignore
+            AnsiLog.error("attach fail, targetPid: " + targetPid + ", error: " + e.getClass().getName() + ": " + e.getMessage());
+            System.exit(1);
+        }
+    }
+
+    private static boolean isProcessRunning(Process process) {
+        try {
+            process.exitValue();
+            return false;
+        } catch (IllegalThreadStateException e) {
+            return true;
+        }
+    }
+
+    private static int exitValueOf(Process process) {
+        try {
+            return process.exitValue();
+        } catch (IllegalThreadStateException e) {
+            return -1;
+        }
+    }
+
+    private static void destroyQuietly(Process process) {
+        if (process == null) {
+            return;
+        }
+        try {
+            process.destroy();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean isJavaProcessAlive(long pid) {
+        try {
+            return listProcessByJps(false).containsKey(pid);
+        } catch (Throwable ignored) {
+            return true;
         }
     }
 

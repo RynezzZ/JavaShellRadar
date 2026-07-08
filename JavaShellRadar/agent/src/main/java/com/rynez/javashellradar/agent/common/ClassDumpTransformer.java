@@ -7,9 +7,9 @@ import java.io.File;
 import java.lang.instrument.ClassFileTransformer;
 import java.lang.instrument.IllegalClassFormatException;
 import java.security.ProtectionDomain;
-import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 
 /**
@@ -26,7 +26,7 @@ public class ClassDumpTransformer implements ClassFileTransformer {
 
     public ClassDumpTransformer(Set<Class<?>> classesToEnhance, File directory) {
         this.classesToEnhance = classesToEnhance;
-        this.dumpResult = new HashMap<Class<?>, File>();
+        this.dumpResult = new ConcurrentHashMap<Class<?>, File>();
         this.directory = directory;
     }
 
@@ -34,8 +34,11 @@ public class ClassDumpTransformer implements ClassFileTransformer {
     public byte[] transform(ClassLoader loader, String className, Class<?> classBeingRedefined,
                             ProtectionDomain protectionDomain, byte[] classfileBuffer)
             throws IllegalClassFormatException {
-        if (classesToEnhance.contains(classBeingRedefined)) {
-            dumpClassIfNecessary(classBeingRedefined, classfileBuffer);
+        try {
+            if (classBeingRedefined != null && classfileBuffer != null && classesToEnhance.contains(classBeingRedefined)) {
+                dumpClassIfNecessary(classBeingRedefined, classfileBuffer);
+            }
+        } catch (Throwable ignored) {
         }
         return null;
     }

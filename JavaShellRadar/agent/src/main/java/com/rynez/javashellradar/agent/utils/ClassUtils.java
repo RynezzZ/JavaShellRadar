@@ -5,7 +5,6 @@ import com.rynez.javashellradar.agent.common.ClassDumpTransformer;
 import java.io.File;
 import java.lang.annotation.Annotation;
 import java.lang.instrument.Instrumentation;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -29,12 +28,17 @@ public class ClassUtils {
     public static synchronized void storeAllLoadedClassesName(File fp, Class<?>[] classes){
         for (Class<?> cls : classes) {
             try{
-                PathUtils.appendTextToFile(fp, cls.getName() + " | " + Integer.toHexString(cls.hashCode()) + " | " + cls.getClassLoader().getClass().getName() + " ｜ " + Integer.toHexString(cls.getClassLoader().hashCode()));
+                ClassLoader loader = cls.getClassLoader();
+                String loaderName = loader == null ? "bootstrap" : loader.getClass().getName();
+                String loaderHash = loader == null ? "bootstrap" : Integer.toHexString(loader.hashCode());
+                PathUtils.appendTextToFile(fp, cls.getName() + " | " + Integer.toHexString(cls.hashCode()) + " | " + loaderName + " | " + loaderHash);
             }catch (Throwable t){
                 try{
-                    PathUtils.appendTextToFile(fp, cls.getName() + " | " + Integer.toHexString(cls.hashCode()) + " | null | null" );
+                    String className = cls == null ? "null" : cls.getName();
+                    String classHash = cls == null ? "null" : Integer.toHexString(cls.hashCode());
+                    PathUtils.appendTextToFile(fp, className + " | " + classHash + " | null | null");
                 }catch (Throwable t1){
-                    t1.printStackTrace();
+                    LogUtils.logit("store loaded class name failed, error: " + t1.getClass().getName());
                 }
             }
         }
@@ -52,8 +56,7 @@ public class ClassUtils {
                     }
                 }
             }
-        }catch (Throwable t){
-
+        }catch (Throwable ignored){
         }
         return false;
     }
