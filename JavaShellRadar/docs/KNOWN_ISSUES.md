@@ -22,4 +22,5 @@
 - Current handling:
   - Do not treat this as a Phase 1 blocker.
   - Keep `--attach-timeout-sec` and `--bytecode-batch-size` as useful diagnostic/operational controls.
+  - Latest reviewed T2 run `20260708-194417_pid25048_unknown_496f23b4` completed with expected findings and runtime registration output.
   - Revisit after core detection/reporting work is stable if more time is available.

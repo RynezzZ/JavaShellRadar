@@ -8,10 +8,11 @@ The current implementation is based on the original copagent workflow, with dete
 
 - Attach to a running JVM and scan loaded classes.
 - Detect suspicious Filter, Servlet, Listener, Valve, Interceptor, Controller, WebSocket, and JSP-related entry points.
+- Correlate suspicious classes with runtime registrations such as Tomcat Filter/Servlet/Listener/Valve/WebSocket entries and Spring MVC mappings.
 - Score classes before bytecode inspection, so higher-risk classes are analyzed more deeply without relying on subjective framework package skips.
 - Inspect bytecode and constants for payload-loading evidence such as Base64 class bytes, gzip payloads, CAFEBABE markers, BCEL markers, reflection, process execution, class loading, and servlet request access.
 - Support incremental status marking with a local cache.
-- Write text and JSON reports for follow-up triage.
+- Write Markdown, text, and JSON reports for follow-up triage.
 
 ## Build
 
@@ -51,6 +52,8 @@ Useful options:
 --bytecode-threshold <score>    minimum outlook score to run bytecode detectors, default 10
 --class-budget-ms <ms>          soft scan budget per class, default 50
 --payload-sweep <priority|all>  payload constant sweep mode, default priority
+--bytecode-batch-size <count>   classes per bytecode capture batch
+--attach-timeout-sec <seconds>  attach helper timeout, default 300, 0 disables timeout
 --json <true|false>             write result.json, default true
 --incremental                   mark status by comparing the local cache
 ```
@@ -58,16 +61,18 @@ Useful options:
 Results are written under:
 
 ```text
-.javashellradar/
+.javashellradar/runs/<timestamp>_pid<pid>_<class-filter>_<random>/
 ```
 
-Common files include `result.txt`, `result.json`, dumped class files, decompiled Java output, and the loaded-class inventory.
+Common files include `result.md`, `result.txt`, `result.json`, dumped class files, decompiled Java output, runtime component inventory, and bytecode capture diagnostics.
 
 ## Detection Notes
 
 JavaShellRadar focuses on runtime entry points. A normal business class is usually less actionable unless it is wired into a request path, container extension point, controller mapping, WebSocket endpoint, or loader chain. This keeps the signal centered on classes that can directly receive or route attacker-controlled traffic.
 
 The detector intentionally avoids broad framework package whitelists. If a class is suspicious by interface, superclass, annotation, loader, location, payload constants, or bytecode behavior, it remains eligible for reporting even when its package name imitates a common library.
+
+Runtime registration evidence is used as an additional signal. For example, a reported class may show the matched Filter URL pattern, Servlet mapping, Listener registration, Tomcat Valve pipeline position, Spring MVC handler mapping, or JSR356 WebSocket endpoint path when that information can be recovered safely from the target JVM.
 
 ## Limitations
 
