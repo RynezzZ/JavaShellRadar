@@ -1,6 +1,7 @@
 package com.rynez.javashellradar.agent;
 
 import com.rynez.javashellradar.agent.common.BytecodeCaptureTransformer;
+import com.rynez.javashellradar.agent.common.WebShellProfile;
 import com.rynez.javashellradar.agent.utils.ClassUtils;
 import com.rynez.javashellradar.agent.utils.InstrumentationUtils;
 import com.rynez.javashellradar.agent.utils.LogUtils;
@@ -269,8 +270,8 @@ public class Agent {
         markdown.append("| 可疑类数量 | ").append(resultClasses.size()).append(" |\n\n");
 
         markdown.append("## 结果索引\n\n");
-        markdown.append("| 序号 | 等级 | 分数 | 状态 | 类名 | CodeSource |\n");
-        markdown.append("| --- | --- | ---: | --- | --- | --- |\n");
+        markdown.append("| 序号 | 等级 | 分数 | 状态 | 可能类型 | 置信度 | 类名 | CodeSource |\n");
+        markdown.append("| --- | --- | ---: | --- | --- | --- | --- | --- |\n");
 
         for(Class<?> clazz: resultClasses){
             File classFile = PathUtils.getStorePath(clazz, true);
@@ -290,19 +291,20 @@ public class Agent {
             if(detectionResult.getSha256() != null && detectionResult.getSha256().length() > 0){
                 currentSha256.add(detectionResult.getSha256());
             }
+            WebShellProfile profile = WebShellProfile.analyze(clazz, detectionResult, sourceFile);
             String tmp = "";
             try{
-                tmp = String.format("order       : %d\nname        : %s\nrisk level  : %s\nscore       : %d\nlevel       : %s\nsha256      : %s\nstatus      : %s\nclassFile   : %s\nsourceFile  : %s\ncodeSource  : %s\nhashcode    : %s\nclassloader : %s\nsuperClass  : %s\ninterfaces  : %s\nevidence    : %s\n\n", order, clazz.getName(), level, detectionResult.getScore(), detectionResult.getRiskLevel(), safe(detectionResult.getSha256()), status, classFile.getAbsolutePath(), sourceFile.getAbsolutePath(), safe(detectionResult.getLocation()), Integer.toHexString(clazz.hashCode()), safeClassLoaderName(clazz), safeSuperClassName(clazz), safeInterfaceNames(clazz), formatEvidence(detectionResult));
+                tmp = String.format("order       : %d\nname        : %s\nrisk level  : %s\nscore       : %d\nlevel       : %s\ntype        : %s (%s)\nprofile     : entry=%s; loader=%s; crypto=%s; protocol=%s; context=%s\ntypeReasons : %s\nsha256      : %s\nstatus      : %s\nclassFile   : %s\nsourceFile  : %s\ncodeSource  : %s\nhashcode    : %s\nclassloader : %s\nsuperClass  : %s\ninterfaces  : %s\nevidence    : %s\n\n", order, clazz.getName(), level, detectionResult.getScore(), detectionResult.getRiskLevel(), safe(profile.getPossibleType()), safe(profile.getConfidence()), safe(profile.getEntry()), safe(profile.getLoader()), safe(profile.getCrypto()), safe(profile.getProtocol()), safe(profile.getContext()), safe(profile.reasonText()), safe(detectionResult.getSha256()), status, classFile.getAbsolutePath(), sourceFile.getAbsolutePath(), safe(detectionResult.getLocation()), Integer.toHexString(clazz.hashCode()), safeClassLoaderName(clazz), safeSuperClassName(clazz), safeInterfaceNames(clazz), formatEvidence(detectionResult));
             }catch (Throwable e){
-                tmp = String.format("order       : %d\nname        : %s\nrisk level  : %s\nscore       : %d\nlevel       : %s\nsha256      : %s\nstatus      : %s\nclassFile   : %s\nsourceFile  : %s\ncodeSource  : %s\nhashcode    : %s\nclassloader : %s\nsuperClass  : [unknown]\ninterfaces  : [unknown]\nevidence    : %s\n\n", order, safeClassName(clazz), level, detectionResult.getScore(), detectionResult.getRiskLevel(), safe(detectionResult.getSha256()), status, classFile.getAbsolutePath(), sourceFile.getAbsolutePath(), safe(detectionResult.getLocation()), Integer.toHexString(clazz.hashCode()), safeClassLoaderName(clazz), formatEvidence(detectionResult));
+                tmp = String.format("order       : %d\nname        : %s\nrisk level  : %s\nscore       : %d\nlevel       : %s\ntype        : %s (%s)\nprofile     : entry=%s; loader=%s; crypto=%s; protocol=%s; context=%s\ntypeReasons : %s\nsha256      : %s\nstatus      : %s\nclassFile   : %s\nsourceFile  : %s\ncodeSource  : %s\nhashcode    : %s\nclassloader : %s\nsuperClass  : [unknown]\ninterfaces  : [unknown]\nevidence    : %s\n\n", order, safeClassName(clazz), level, detectionResult.getScore(), detectionResult.getRiskLevel(), safe(profile.getPossibleType()), safe(profile.getConfidence()), safe(profile.getEntry()), safe(profile.getLoader()), safe(profile.getCrypto()), safe(profile.getProtocol()), safe(profile.getContext()), safe(profile.reasonText()), safe(detectionResult.getSha256()), status, classFile.getAbsolutePath(), sourceFile.getAbsolutePath(), safe(detectionResult.getLocation()), Integer.toHexString(clazz.hashCode()), safeClassLoaderName(clazz), formatEvidence(detectionResult));
             }
             if(level.equals("high")){
                 highLevel += tmp;
             }else{
                 normalLevel += tmp;
             }
-            appendMarkdownIndex(markdown, order, clazz, detectionResult, status);
-            jsonItems.add(toJsonItem(order, clazz, detectionResult, classFile, sourceFile, status));
+            appendMarkdownIndex(markdown, order, clazz, detectionResult, status, profile);
+            jsonItems.add(toJsonItem(order, clazz, detectionResult, classFile, sourceFile, status, profile));
             order += 1;
         }
 
@@ -323,7 +325,8 @@ public class Agent {
                 detectionResult = new DetectionResult(DetectionContext.fromClass(clazz));
             }
             String status = cache.statusOf(detectionResult.getSha256());
-            appendMarkdownDetail(markdown, order, clazz, detectionResult, classFile, sourceFile, status);
+            WebShellProfile profile = WebShellProfile.analyze(clazz, detectionResult, sourceFile);
+            appendMarkdownDetail(markdown, order, clazz, detectionResult, classFile, sourceFile, status, profile);
             order += 1;
         }
 
@@ -632,7 +635,7 @@ public class Agent {
         return builder.toString();
     }
 
-    private static void appendMarkdownIndex(StringBuilder markdown, int order, Class<?> clazz, DetectionResult detectionResult, String status){
+    private static void appendMarkdownIndex(StringBuilder markdown, int order, Class<?> clazz, DetectionResult detectionResult, String status, WebShellProfile profile){
         markdown.append("| ")
                 .append(order)
                 .append(" | ")
@@ -641,6 +644,10 @@ public class Agent {
                 .append(detectionResult.getScore())
                 .append(" | ")
                 .append(markdownEscape(status))
+                .append(" | ")
+                .append(markdownEscape(profile.getPossibleType()))
+                .append(" | ")
+                .append(markdownEscape(profile.getConfidence()))
                 .append(" | `")
                 .append(markdownEscape(safeClassName(clazz)))
                 .append("` | ")
@@ -648,7 +655,7 @@ public class Agent {
                 .append(" |\n");
     }
 
-    private static void appendMarkdownDetail(StringBuilder markdown, int order, Class<?> clazz, DetectionResult detectionResult, File classFile, File sourceFile, String status){
+    private static void appendMarkdownDetail(StringBuilder markdown, int order, Class<?> clazz, DetectionResult detectionResult, File classFile, File sourceFile, String status, WebShellProfile profile){
         markdown.append("### ")
                 .append(order)
                 .append(". `")
@@ -668,6 +675,19 @@ public class Agent {
         markdown.append("| ClassLoader | ").append(markdownEscape(safeClassLoaderName(clazz))).append(" |\n");
         markdown.append("| 父类 | ").append(markdownEscape(safeSuperClassName(clazz))).append(" |\n");
         markdown.append("| 实现接口 | ").append(markdownEscape(safeInterfaceNames(clazz))).append(" |\n");
+        markdown.append("\n");
+
+        markdown.append("#### 类型画像\n\n");
+        markdown.append("| 项目 | 值 |\n");
+        markdown.append("| --- | --- |\n");
+        markdown.append("| 可能类型 | ").append(markdownEscape(profile.getPossibleType())).append(" |\n");
+        markdown.append("| 置信度 | ").append(markdownEscape(profile.getConfidence())).append(" |\n");
+        markdown.append("| 入口 | ").append(markdownEscape(profile.getEntry())).append(" |\n");
+        markdown.append("| Loader | ").append(markdownEscape(profile.getLoader())).append(" |\n");
+        markdown.append("| Crypto | ").append(markdownEscape(profile.getCrypto())).append(" |\n");
+        markdown.append("| Protocol | ").append(markdownEscape(profile.getProtocol())).append(" |\n");
+        markdown.append("| Context | ").append(markdownEscape(profile.getContext())).append(" |\n");
+        markdown.append("| 画像依据 | ").append(markdownEscape(profile.reasonText())).append(" |\n");
         markdown.append("\n");
 
         markdown.append("| 检测器 | 规则 | 分值 | 标签 | 描述 |\n");
@@ -767,7 +787,7 @@ public class Agent {
         return builder.toString();
     }
 
-    private static String toJsonItem(int order, Class<?> clazz, DetectionResult detectionResult, File classFile, File sourceFile, String status){
+    private static String toJsonItem(int order, Class<?> clazz, DetectionResult detectionResult, File classFile, File sourceFile, String status, WebShellProfile profile){
         StringBuilder builder = new StringBuilder();
         builder.append("    {\n");
         builder.append("      \"order\": ").append(order).append(",\n");
@@ -784,6 +804,24 @@ public class Agent {
         builder.append("      \"score\": ").append(detectionResult.getScore()).append(",\n");
         builder.append("      \"level\": \"").append(detectionResult.getRiskLevel()).append("\",\n");
         builder.append("      \"status\": \"").append(status).append("\",\n");
+        builder.append("      \"profile\": {\n");
+        builder.append("        \"possibleType\": \"").append(jsonEscape(profile.getPossibleType())).append("\",\n");
+        builder.append("        \"confidence\": \"").append(jsonEscape(profile.getConfidence())).append("\",\n");
+        builder.append("        \"entry\": \"").append(jsonEscape(profile.getEntry())).append("\",\n");
+        builder.append("        \"loader\": \"").append(jsonEscape(profile.getLoader())).append("\",\n");
+        builder.append("        \"crypto\": \"").append(jsonEscape(profile.getCrypto())).append("\",\n");
+        builder.append("        \"protocol\": \"").append(jsonEscape(profile.getProtocol())).append("\",\n");
+        builder.append("        \"context\": \"").append(jsonEscape(profile.getContext())).append("\",\n");
+        builder.append("        \"reasons\": [");
+        List<String> reasons = profile.getReasons();
+        for(int i = 0; i < reasons.size(); i++){
+            if(i > 0){
+                builder.append(", ");
+            }
+            builder.append("\"").append(jsonEscape(reasons.get(i))).append("\"");
+        }
+        builder.append("]\n");
+        builder.append("      },\n");
         builder.append("      \"evidence\": [");
         List<Evidence> evidenceList = detectionResult.getEvidenceList();
         for(int i = 0; i < evidenceList.size(); i++){
