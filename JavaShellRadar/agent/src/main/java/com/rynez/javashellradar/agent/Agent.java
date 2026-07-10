@@ -37,6 +37,8 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -291,9 +293,11 @@ public class Agent {
     }
 
     private static void writeResults(List<Class<?>> resultClasses, Map<Class<?>, DetectionResult> detectionResults, Map<Class<?>, List<RuntimeComponentScanner.ComponentDescriptor>> runtimeComponentsByClass, Map<Class<?>, byte[]> capturedBytecode, ScanCache cache, AgentOptions options){
+        List<ReportItem> reportItems = prepareReportItems(resultClasses, detectionResults, runtimeComponentsByClass, capturedBytecode, cache);
+        sortReportItems(reportItems);
         int order = 1;
 
-        String results = "All Suspicious Class    : " + resultClasses.size() + "\n\n";
+        String results = "All Suspicious Class    : " + reportItems.size() + "\n\n";
         String highLevel = "============================================================\nhigh risk level Class   : \n";
         String normalLevel = "============================================================\nnormal risk level Class : \n";
         StringBuilder markdown = new StringBuilder();
@@ -317,14 +321,11 @@ public class Agent {
         markdown.append("| 序号 | 等级 | 分数 | 状态 | 可能类型 | 置信度 | Runtime 注册 | 类名 | CodeSource |\n");
         markdown.append("| --- | --- | ---: | --- | --- | --- | --- | --- | --- |\n");
 
-        for(Class<?> clazz: resultClasses){
-            writeCapturedArtifacts(clazz, capturedBytecode == null ? null : capturedBytecode.get(clazz));
-            File classFile = PathUtils.getStorePath(clazz, true);
-            File sourceFile = PathUtils.getStorePath(clazz, false);
-            DetectionResult detectionResult = detectionResults.get(clazz);
-            if(detectionResult == null){
-                detectionResult = new DetectionResult(DetectionContext.fromClass(clazz));
-            }
+        for(ReportItem item: reportItems){
+            Class<?> clazz = item.clazz;
+            File classFile = item.classFile;
+            File sourceFile = item.sourceFile;
+            DetectionResult detectionResult = item.detectionResult;
             String level = detectionResult.getScore() >= RiskScore.HIGH ? "high" : "normal";
             if(detectionResult.getScore() >= RiskScore.HIGH){
                 highCount += 1;
@@ -332,12 +333,12 @@ public class Agent {
             if(detectionResult.getScore() >= RiskScore.CRITICAL){
                 criticalCount += 1;
             }
-            String status = cache.statusOf(detectionResult.getSha256());
+            String status = item.status;
             if(detectionResult.getSha256() != null && detectionResult.getSha256().length() > 0){
                 currentSha256.add(detectionResult.getSha256());
             }
-            WebShellProfile profile = WebShellProfile.analyze(clazz, detectionResult, sourceFile);
-            List<RuntimeComponentScanner.ComponentDescriptor> runtimeComponents = runtimeComponentsByClass == null ? null : runtimeComponentsByClass.get(clazz);
+            WebShellProfile profile = item.profile;
+            List<RuntimeComponentScanner.ComponentDescriptor> runtimeComponents = item.runtimeComponents;
             String tmp = "";
             try{
                 tmp = String.format("order       : %d\nname        : %s\nrisk level  : %s\nscore       : %d\nlevel       : %s\ntype        : %s (%s)\nprofile     : entry=%s; loader=%s; crypto=%s; protocol=%s; context=%s\ntypeReasons : %s\nsha256      : %s\nstatus      : %s\nclassFile   : %s\nsourceFile  : %s\ncodeSource  : %s\nhashcode    : %s\nclassloader : %s\nsuperClass  : %s\ninterfaces  : %s\nruntime     : %s\nevidence    : %s\n\n", order, clazz.getName(), level, detectionResult.getScore(), detectionResult.getRiskLevel(), safe(profile.getPossibleType()), safe(profile.getConfidence()), safe(profile.getEntry()), safe(profile.getLoader()), safe(profile.getCrypto()), safe(profile.getProtocol()), safe(profile.getContext()), safe(profile.reasonText()), safe(detectionResult.getSha256()), status, classFile.getAbsolutePath(), sourceFile.getAbsolutePath(), safe(detectionResult.getLocation()), Integer.toHexString(clazz.hashCode()), safeClassLoaderName(clazz), safeSuperClassName(clazz), safeInterfaceNames(clazz), formatRuntimeComponents(runtimeComponents), formatEvidence(detectionResult));
@@ -363,17 +364,8 @@ public class Agent {
 
         markdown.append("## 详情\n\n");
         order = 1;
-        for(Class<?> clazz: resultClasses){
-            writeCapturedArtifacts(clazz, capturedBytecode == null ? null : capturedBytecode.get(clazz));
-            File classFile = PathUtils.getStorePath(clazz, true);
-            File sourceFile = PathUtils.getStorePath(clazz, false);
-            DetectionResult detectionResult = detectionResults.get(clazz);
-            if(detectionResult == null){
-                detectionResult = new DetectionResult(DetectionContext.fromClass(clazz));
-            }
-            String status = cache.statusOf(detectionResult.getSha256());
-            WebShellProfile profile = WebShellProfile.analyze(clazz, detectionResult, sourceFile);
-            appendMarkdownDetail(markdown, order, clazz, detectionResult, classFile, sourceFile, status, profile, runtimeComponentsByClass == null ? null : runtimeComponentsByClass.get(clazz));
+        for(ReportItem item: reportItems){
+            appendMarkdownDetail(markdown, order, item.clazz, item.detectionResult, item.classFile, item.sourceFile, item.status, item.profile, item.runtimeComponents);
             order += 1;
         }
 
@@ -385,6 +377,233 @@ public class Agent {
         }
         cache.store(new File(agent_work_directory, "cache.json"), currentSha256);
         LogUtils.progress("Result written: " + new File(agent_work_directory, "result.md").getAbsolutePath());
+    }
+
+    private static List<ReportItem> prepareReportItems(List<Class<?>> resultClasses, Map<Class<?>, DetectionResult> detectionResults, Map<Class<?>, List<RuntimeComponentScanner.ComponentDescriptor>> runtimeComponentsByClass, Map<Class<?>, byte[]> capturedBytecode, ScanCache cache){
+        List<ReportItem> items = new ArrayList<ReportItem>();
+        for(int i = 0; i < resultClasses.size(); i++){
+            Class<?> clazz = resultClasses.get(i);
+            writeCapturedArtifacts(clazz, capturedBytecode == null ? null : capturedBytecode.get(clazz));
+            File classFile = PathUtils.getStorePath(clazz, true);
+            File sourceFile = PathUtils.getStorePath(clazz, false);
+            DetectionResult detectionResult = detectionResults == null ? null : detectionResults.get(clazz);
+            if(detectionResult == null){
+                detectionResult = new DetectionResult(DetectionContext.fromClass(clazz));
+            }
+            String status = cache == null ? "unknown" : cache.statusOf(detectionResult.getSha256());
+            WebShellProfile profile = WebShellProfile.analyze(clazz, detectionResult, sourceFile);
+            List<RuntimeComponentScanner.ComponentDescriptor> runtimeComponents = runtimeComponentsByClass == null ? null : runtimeComponentsByClass.get(clazz);
+            items.add(new ReportItem(clazz, detectionResult, classFile, sourceFile, status, profile, runtimeComponents, i));
+        }
+        return items;
+    }
+
+    private static void sortReportItems(List<ReportItem> items){
+        Collections.sort(items, new Comparator<ReportItem>() {
+            public int compare(ReportItem left, ReportItem right) {
+                int value = compareDesc(noCodeSourceRank(left), noCodeSourceRank(right));
+                if(value != 0) return value;
+                value = compareDesc(entryRank(left), entryRank(right));
+                if(value != 0) return value;
+                value = compareDesc(scoreOf(left), scoreOf(right));
+                if(value != 0) return value;
+                value = compareDesc(behaviorRank(left), behaviorRank(right));
+                if(value != 0) return value;
+                value = compareDesc(runtimeRank(left), runtimeRank(right));
+                if(value != 0) return value;
+                value = compareAsc(traceRank(left), traceRank(right));
+                if(value != 0) return value;
+                value = safeClassName(left.clazz).compareTo(safeClassName(right.clazz));
+                if(value != 0) return value;
+                return compareAsc(left.originalOrder, right.originalOrder);
+            }
+        });
+    }
+
+    private static int compareDesc(int left, int right){
+        if(left == right) return 0;
+        return left > right ? -1 : 1;
+    }
+
+    private static int compareAsc(int left, int right){
+        if(left == right) return 0;
+        return left < right ? -1 : 1;
+    }
+
+    private static int scoreOf(ReportItem item){
+        return item == null || item.detectionResult == null ? 0 : item.detectionResult.getScore();
+    }
+
+    private static int noCodeSourceRank(ReportItem item){
+        if(item == null || item.detectionResult == null){
+            return 0;
+        }
+        if(safe(item.detectionResult.getLocation()).length() == 0){
+            return 2;
+        }
+        if(hasRuntimeNoCodeSource(item) || hasEvidenceRule(item.detectionResult, "location-none") || hasEvidenceRule(item.detectionResult, "registered-no-codesource")){
+            return 1;
+        }
+        return 0;
+    }
+
+    private static int entryRank(ReportItem item){
+        if(item == null){
+            return 0;
+        }
+        if(item.profile != null && safe(item.profile.getEntry()).length() > 0){
+            return 3;
+        }
+        if(hasRuntimeComponents(item)){
+            return 3;
+        }
+        if(isEntryClass(item.clazz)){
+            return 3;
+        }
+        if(hasEvidenceTag(item.detectionResult, "runtime.component")){
+            return 2;
+        }
+        return 0;
+    }
+
+    private static int behaviorRank(ReportItem item){
+        DetectionResult result = item == null ? null : item.detectionResult;
+        if(result == null){
+            return 0;
+        }
+        if(hasEvidenceTag(result, "behavior.tunnel") || hasEvidenceTag(result, "command")){
+            return 3;
+        }
+        if(hasEvidenceTag(result, "payload") || hasEvidenceTag(result, "defineClass") || hasEvidenceTag(result, "bcel")){
+            return 2;
+        }
+        if(hasEvidenceTag(result, "agent") || hasEvidenceTag(result, "transformer")){
+            return 2;
+        }
+        if(hasEvidenceTag(result, "script")){
+            return 1;
+        }
+        return 0;
+    }
+
+    private static int runtimeRank(ReportItem item){
+        if(item == null || item.runtimeComponents == null || item.runtimeComponents.isEmpty()){
+            return 0;
+        }
+        for(int i = 0; i < item.runtimeComponents.size(); i++){
+            RuntimeComponentScanner.ComponentDescriptor descriptor = item.runtimeComponents.get(i);
+            if(descriptor != null && descriptor.isStrong()){
+                return 2;
+            }
+        }
+        return 1;
+    }
+
+    private static int traceRank(ReportItem item){
+        String className = item == null ? "" : safeClassName(item.clazz);
+        if(className.startsWith("jdk.nashorn.internal.scripts.")
+                || className.indexOf("$$Lambda$") >= 0
+                || className.indexOf("$Proxy") >= 0
+                || className.indexOf("$$EnhancerBy") >= 0
+                || className.indexOf("$ByteBuddy$") >= 0){
+            return 1;
+        }
+        return 0;
+    }
+
+    private static boolean hasRuntimeComponents(ReportItem item){
+        return item != null && item.runtimeComponents != null && !item.runtimeComponents.isEmpty();
+    }
+
+    private static boolean hasRuntimeNoCodeSource(ReportItem item){
+        if(item == null || item.runtimeComponents == null){
+            return false;
+        }
+        for(int i = 0; i < item.runtimeComponents.size(); i++){
+            RuntimeComponentScanner.ComponentDescriptor descriptor = item.runtimeComponents.get(i);
+            if(descriptor != null && descriptor.isNoCodeSource()){
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasEvidenceTag(DetectionResult result, String tag){
+        return result != null && tag != null && result.getTags().contains(tag);
+    }
+
+    private static boolean hasEvidenceRule(DetectionResult result, String rule){
+        if(result == null || rule == null){
+            return false;
+        }
+        List<Evidence> evidenceList = result.getEvidenceList();
+        for(int i = 0; i < evidenceList.size(); i++){
+            Evidence evidence = evidenceList.get(i);
+            if(rule.equals(evidence.getRuleName())){
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isEntryClass(Class<?> clazz){
+        return assignable(clazz, "javax.servlet.Filter")
+                || assignable(clazz, "jakarta.servlet.Filter")
+                || assignable(clazz, "javax.servlet.Servlet")
+                || assignable(clazz, "jakarta.servlet.Servlet")
+                || assignable(clazz, "javax.servlet.ServletRequestListener")
+                || assignable(clazz, "jakarta.servlet.ServletRequestListener")
+                || assignable(clazz, "javax.servlet.ServletContextListener")
+                || assignable(clazz, "jakarta.servlet.ServletContextListener")
+                || assignable(clazz, "org.apache.catalina.Valve")
+                || assignable(clazz, "org.springframework.web.servlet.HandlerInterceptor")
+                || assignable(clazz, "org.springframework.web.servlet.mvc.Controller")
+                || assignable(clazz, "org.springframework.web.server.WebFilter")
+                || assignable(clazz, "org.springframework.web.server.WebHandler")
+                || assignable(clazz, "org.springframework.web.reactive.function.server.HandlerFunction")
+                || assignable(clazz, "io.netty.channel.ChannelHandler")
+                || assignable(clazz, "reactor.netty.ChannelPipelineConfigurer")
+                || assignable(clazz, "javax.websocket.Endpoint")
+                || assignable(clazz, "jakarta.websocket.Endpoint")
+                || assignable(clazz, "org.eclipse.jetty.server.Handler")
+                || assignable(clazz, "org.eclipse.jetty.server.HttpConfiguration$Customizer")
+                || assignable(clazz, "io.undertow.server.HttpHandler")
+                || assignable(clazz, "com.opensymphony.xwork2.Action")
+                || assignable(clazz, "org.apache.dubbo.rpc.Filter")
+                || assignable(clazz, "com.alibaba.dubbo.rpc.Filter");
+    }
+
+    private static boolean assignable(Class<?> clazz, String target){
+        Class<?> current = clazz;
+        while(current != null){
+            if(target.equals(current.getName())){
+                return true;
+            }
+            Class<?>[] interfaces = current.getInterfaces();
+            for(int i = 0; i < interfaces.length; i++){
+                if(interfaceMatches(interfaces[i], target)){
+                    return true;
+                }
+            }
+            current = current.getSuperclass();
+        }
+        return false;
+    }
+
+    private static boolean interfaceMatches(Class<?> type, String target){
+        if(type == null){
+            return false;
+        }
+        if(target.equals(type.getName())){
+            return true;
+        }
+        Class<?>[] parents = type.getInterfaces();
+        for(int i = 0; i < parents.length; i++){
+            if(interfaceMatches(parents[i], target)){
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void writeCapturedArtifacts(Class<?> clazz, byte[] bytecode){
@@ -1332,6 +1551,28 @@ public class Agent {
             }
         }
         PathUtils.writeTextToFile(file, builder.toString());
+    }
+
+    private static final class ReportItem {
+        private final Class<?> clazz;
+        private final DetectionResult detectionResult;
+        private final File classFile;
+        private final File sourceFile;
+        private final String status;
+        private final WebShellProfile profile;
+        private final List<RuntimeComponentScanner.ComponentDescriptor> runtimeComponents;
+        private final int originalOrder;
+
+        private ReportItem(Class<?> clazz, DetectionResult detectionResult, File classFile, File sourceFile, String status, WebShellProfile profile, List<RuntimeComponentScanner.ComponentDescriptor> runtimeComponents, int originalOrder) {
+            this.clazz = clazz;
+            this.detectionResult = detectionResult;
+            this.classFile = classFile;
+            this.sourceFile = sourceFile;
+            this.status = status;
+            this.profile = profile;
+            this.runtimeComponents = runtimeComponents;
+            this.originalOrder = originalOrder;
+        }
     }
 
     private static final class TransformerDescriptor {
