@@ -23,8 +23,14 @@ public final class BytecodeRules {
             new MethodRule("method.filter", "tomcat.api", "org\\.apache\\.catalina\\.core\\.StandardContext|org\\.apache\\.catalina\\.Context", "addFilter|addFilterDef|addFilterMap|addFilterMapBefore|filterStart", RiskScore.HIGH),
             new MethodRule("method.addListener", "tomcat.api", "org\\.apache\\.catalina\\.core\\.StandardContext|org\\.apache\\.catalina\\.Context", "addApplicationEventListener|addWrapperListener|addApplicationListener|addNotificationListener", RiskScore.HIGH),
             new MethodRule("method.addValve", "tomcat.api", "org\\.apache\\.catalina\\.Pipeline|org\\.apache\\.catalina\\.core\\.StandardPipeline", "addValve", RiskScore.HIGH),
+            new MethodRule("method.netty.pipeline", "netty.api", "io\\.netty\\.channel\\.ChannelPipeline|io\\.netty\\.channel\\.Channel", "addBefore|addAfter|addFirst|addLast|pipeline", SIGNAL),
+            new MethodRule("source.netty.http", "source", "io\\.netty\\.handler\\.codec\\.http\\..*|io\\.netty\\.buffer\\.ByteBuf|io\\.netty\\.channel\\.ChannelHandlerContext", "uri|headers|get|content|toString|writeAndFlush|fireChannelRead|channel", CONTEXT),
+            new MethodRule("source.webflux.http", "source", "org\\.springframework\\.web\\.server\\.ServerWebExchange|org\\.springframework\\.http\\.server\\.reactive\\.ServerHttpRequest|org\\.springframework\\.http\\.server\\.reactive\\.ServerHttpResponse|org\\.springframework\\.http\\.HttpHeaders", "getRequest|getResponse|getHeaders|getBody|getFirst|getContentType|getLocalAddress|writeWith|bufferFactory", CONTEXT),
+            new MethodRule("method.reactor.tcp", "tunnel", "reactor\\.netty\\.tcp\\.TcpClient|reactor\\.netty\\.Connection|reactor\\.netty\\.NettyOutbound|reactor\\.netty\\.NettyInbound", "create|host|port|option|connect|handle|doOnConnected|doOnDisconnected|outbound|inbound|receive|sendByteArray", SIGNAL),
+            new MethodRule("method.reactive.sink", "reactive", "reactor\\.core\\.publisher\\.Sinks\\$Many|reactor\\.core\\.publisher\\.Sinks|reactor\\.core\\.publisher\\.Flux|reactor\\.core\\.publisher\\.Mono", "many|unicast|onBackpressureBuffer|tryEmitNext|asFlux|flatMap|subscribe", CONTEXT),
             new MethodRule("MethodUtil.invoke", "invoke", "sun\\.reflect\\.misc\\.MethodUtil", "invoke", SIGNAL),
             new MethodRule("method.MethodAccessor", "invoke", "jdk\\.internal\\.reflect\\..*|sun\\.reflect\\..*", "invoke|getConstructorAccessor|getMethodAccessor|getReflectionFactory|getReplaceResolveForSerialization|newConstructor.*|newField.*|newMethod.*", SIGNAL),
+            new MethodRule("method.reflection.invoke", "invoke", "java\\.lang\\.reflect\\.Method", "invoke", RiskScore.LOW),
             new MethodRule("method.reflection.instance", "instance", "java\\.lang\\.reflect\\.Constructor|java\\.lang\\.Class", "newInstance", RiskScore.LOW),
             new MethodRule("method.unsafe", "agent", "sun\\.misc\\.Unsafe|jdk\\.internal\\.misc\\.Unsafe", "allocateMemory|allocateInstance", SIGNAL),
             new MethodRule("method.InstrumentationImpl", "agent", "sun\\.instrument\\.InstrumentationImpl", "<init>|redefineClasses.*|.*Transformer|retransformClasses.*|setNative.*|getAllLoadedClasses.*|getInitiatedClasses.*|appendTo.+|addTransformer|findTransformerManager|loadClassAnd.*", RiskScore.HIGH),
@@ -47,6 +53,7 @@ public final class BytecodeRules {
             new FieldRule("field.spring.mappings", "spring", ".*", "mappingRegistry|handlerMethod|adaptedInterceptors", SIGNAL),
             new FieldRule("field.weblogic", "weblogic", "weblogic\\.work\\.ExecuteThread|weblogic\\.servlet\\.internal\\.WebAppServletContext|.*", "workEntry|classLoader|cachedClasses|connectionHandler", SIGNAL),
             new FieldRule("field.jetty", "jetty", ".*", "_filterPathMappings|_servletHandler", SIGNAL),
+            new FieldRule("field.netty", "netty", "io\\.netty\\..*|reactor\\.netty\\..*|.*Netty.*|.*Channel.*|.*Handler.*", "pipeline|handlerClass|doOnChannelInit|requestBody", SIGNAL),
             new FieldRule("field.WebSphere", "WebSphere", ".*", "currentThreadsIExtendedRequest|wsThreadLocals", SIGNAL),
             new FieldRule("raspSpy", "raspSpy", "com\\.qt\\.rasp\\.agent[0-9]\\.AgentBootstrap|.*", "spyInstance|NOP_SPY|raspClassLoader", SIGNAL)
     };

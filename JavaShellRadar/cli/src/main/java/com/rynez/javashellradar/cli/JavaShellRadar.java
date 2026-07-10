@@ -413,12 +413,28 @@ public class JavaShellRadar {
         }
         virtualMachine.loadAgent(agent_jar_path, filterClass);
     }catch (Throwable t){
-        t.printStackTrace();
+        if(isNonNumericAttachResponse(t)){
+            AnsiLog.warn("Attach channel returned a non-numeric response after loadAgent. The agent may still have completed; check result.md and progress.log in the scan output directory.");
+            AnsiLog.warn("Attach response detail: {}", t.toString());
+        }else{
+            t.printStackTrace();
+        }
     } finally {
         if (null != virtualMachine) {
             virtualMachine.detach();
         }
     }
 }
+
+    private static boolean isNonNumericAttachResponse(Throwable throwable){
+        if(throwable == null){
+            return false;
+        }
+        String message = throwable.getMessage();
+        if(message != null && message.indexOf("Non-numeric value found") >= 0){
+            return true;
+        }
+        return isNonNumericAttachResponse(throwable.getCause());
+    }
 
 }

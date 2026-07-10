@@ -23,7 +23,13 @@ public class AnnotationDetector implements Detector {
             "org.springframework.messaging.handler.annotation.MessageMapping",
             "org.springframework.messaging.handler.annotation.SubscribeMapping",
             "javax.websocket.server.ServerEndpoint",
-            "jakarta.websocket.server.ServerEndpoint"
+            "jakarta.websocket.server.ServerEndpoint",
+            "org.apache.struts2.convention.annotation.Action",
+            "org.apache.struts2.convention.annotation.Namespace",
+            "org.apache.struts2.convention.annotation.ParentPackage",
+            "org.apache.dubbo.config.annotation.DubboService",
+            "org.apache.dubbo.config.annotation.Service",
+            "com.alibaba.dubbo.config.annotation.Service"
     };
 
     public String getName() {

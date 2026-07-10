@@ -31,6 +31,9 @@ public class RuntimeComponentScanner {
         diagnostics.clear();
         Map<Class<?>, List<ComponentDescriptor>> components = new LinkedHashMap<Class<?>, List<ComponentDescriptor>>();
         scanTomcat(loadedClasses, components);
+        scanJetty(loadedClasses, components);
+        scanUndertow(loadedClasses, components);
+        scanNetty(loadedClasses, components);
         diag("runtime.component.class.count=" + components.size());
         return components;
     }
@@ -267,7 +270,8 @@ public class RuntimeComponentScanner {
         String name = loader.getClass().getName();
         return name.indexOf("WebappClassLoader") >= 0
                 || name.indexOf("ParallelWebappClassLoader") >= 0
-                || name.indexOf("LaunchedURLClassLoader") >= 0;
+                || name.indexOf("LaunchedURLClassLoader") >= 0
+                || name.indexOf("org.eclipse.jetty.webapp.WebAppClassLoader") >= 0;
     }
 
     private static boolean isTomcatContext(Object context) {
@@ -370,6 +374,7 @@ public class RuntimeComponentScanner {
                             contextName, servletName, findServletMappings(context, servletName), "Servlet wrapper is registered in StandardContext"));
                 }
                 scanSpringMvcFromServlet(instance, contextName, components);
+                scanSpringWebFluxFromServlet(instance, contextName, components);
             }
         } catch (Throwable ignored) {
         }
@@ -395,6 +400,170 @@ public class RuntimeComponentScanner {
             applicationContext = getFieldValueQuietly(servlet, "webApplicationContext");
         }
         scanSpringHandlerMappings(handlerMappings, applicationContext, contextName, components);
+    }
+
+    private static void scanSpringWebFluxFromServlet(Object servlet, String contextName, Map<Class<?>, List<ComponentDescriptor>> components) {
+        if (servlet == null) {
+            return;
+        }
+        String className = servlet.getClass().getName();
+        if (className.indexOf("ServletHttpHandlerAdapter") < 0 && className.indexOf("HttpHandler") < 0) {
+            return;
+        }
+        Object httpHandler = firstFieldValue(servlet, new String[]{"httpHandler", "handler", "delegate"});
+        if (httpHandler == null) {
+            httpHandler = servlet;
+        }
+        scanSpringWebFluxObject(httpHandler, contextName, components, "ServletHttpHandlerAdapter", identitySet(), 0);
+    }
+
+    private static void scanSpringWebFluxObject(Object object, String contextName, Map<Class<?>, List<ComponentDescriptor>> components, String registry, Set<Object> visited, int depth) {
+        if (object == null || depth > 8 || visited.contains(object)) {
+            return;
+        }
+        visited.add(object);
+        if (object instanceof Class || object instanceof String || object instanceof Number || object instanceof Boolean || object instanceof Character) {
+            return;
+        }
+        Class clazz = object.getClass();
+        String className = clazz.getName();
+        if (implementsInterface(clazz, "org.springframework.web.server.WebFilter")) {
+            add(components, clazz, new ComponentDescriptor("SpringWebFlux", "WebFilter", registry,
+                    contextName, clazz.getName(), "", "Spring WebFlux WebFilter is present in HttpHandler chain"));
+        }
+        if (implementsInterface(clazz, "org.springframework.web.server.WebHandler")) {
+            add(components, clazz, new ComponentDescriptor("SpringWebFlux", "WebHandler", registry,
+                    contextName, clazz.getName(), "", "Spring WebFlux WebHandler is present in HttpHandler chain"));
+        }
+        if (className.indexOf("DispatcherHandler") >= 0) {
+            scanSpringWebFluxHandlerMappings(firstFieldValue(object, new String[]{"handlerMappings", "handlerMappingsSupplier"}), contextName, components, registry + ".DispatcherHandler");
+        }
+        if (className.indexOf("HandlerMapping") >= 0) {
+            scanSpringWebFluxHandlerMapping(object, contextName, components, registry);
+        }
+        if (!isSpringWebFluxGraphObject(object)) {
+            return;
+        }
+        if (clazz.isArray()) {
+            int length = Array.getLength(object);
+            for (int i = 0; i < length; i++) {
+                scanSpringWebFluxObject(Array.get(object, i), contextName, components, registry, visited, depth + 1);
+            }
+            return;
+        }
+        if (object instanceof Map) {
+            Map map = (Map) object;
+            for (Object value : map.values()) {
+                scanSpringWebFluxObject(value, contextName, components, registry, visited, depth + 1);
+            }
+            return;
+        }
+        if (object instanceof Iterable) {
+            for (Object value : (Iterable) object) {
+                scanSpringWebFluxObject(value, contextName, components, registry, visited, depth + 1);
+            }
+            return;
+        }
+        Class current = clazz;
+        while (current != null && current != Object.class) {
+            Field[] fields = current.getDeclaredFields();
+            for (int i = 0; i < fields.length; i++) {
+                Field field = fields[i];
+                if (Modifier.isStatic(field.getModifiers())) {
+                    continue;
+                }
+                try {
+                    field.setAccessible(true);
+                    scanSpringWebFluxObject(field.get(object), contextName, components, registry + "." + field.getName(), visited, depth + 1);
+                } catch (Throwable ignored) {
+                }
+            }
+            current = current.getSuperclass();
+        }
+    }
+
+    private static boolean isSpringWebFluxGraphObject(Object object) {
+        if (object == null) {
+            return false;
+        }
+        String name = object.getClass().getName();
+        return name.startsWith("org.springframework.http.server.reactive.")
+                || name.startsWith("org.springframework.web.server.")
+                || name.startsWith("org.springframework.web.reactive.")
+                || name.startsWith("org.springframework.web.socket.server.")
+                || name.startsWith("org.springframework.boot.web.embedded.netty.");
+    }
+
+    private static void scanSpringWebFluxHandlerMappings(Object handlerMappings, String contextName, Map<Class<?>, List<ComponentDescriptor>> components, String registry) {
+        if (handlerMappings == null) {
+            return;
+        }
+        Object value = handlerMappings;
+        if (value.getClass().getName().indexOf("Supplier") >= 0) {
+            Object supplied = invokeQuietly(value, "get");
+            if (supplied != null) {
+                value = supplied;
+            }
+        }
+        if (value == null) {
+            return;
+        }
+        if (value.getClass().isArray()) {
+            int length = Array.getLength(value);
+            for (int i = 0; i < length; i++) {
+                scanSpringWebFluxHandlerMapping(Array.get(value, i), contextName, components, registry);
+            }
+            return;
+        }
+        if (value instanceof Iterable) {
+            for (Object handlerMapping : (Iterable) value) {
+                scanSpringWebFluxHandlerMapping(handlerMapping, contextName, components, registry);
+            }
+            return;
+        }
+        scanSpringWebFluxHandlerMapping(value, contextName, components, registry);
+    }
+
+    private static void scanSpringWebFluxHandlerMapping(Object handlerMapping, String contextName, Map<Class<?>, List<ComponentDescriptor>> components, String registry) {
+        if (handlerMapping == null) {
+            return;
+        }
+        String mappingRegistry = registry + "." + handlerMapping.getClass().getName();
+        Object handlerMethods = invokeQuietly(handlerMapping, "getHandlerMethods");
+        if (handlerMethods instanceof Map) {
+            Map map = (Map) handlerMethods;
+            for (Object entryObject : map.entrySet()) {
+                Map.Entry entry = (Map.Entry) entryObject;
+                Object handlerMethod = entry.getValue();
+                Class handlerClass = springHandlerMethodClass(handlerMethod);
+                if (handlerClass != null) {
+                    add(components, handlerClass, new ComponentDescriptor("SpringWebFlux", "Controller", mappingRegistry + ".handlerMethods",
+                            contextName, springHandlerMethodName(handlerMethod, handlerClass), String.valueOf(entry.getKey()),
+                            "Spring WebFlux handler method is registered in HandlerMapping"));
+                }
+            }
+        }
+        scanSpringWebFluxHandlerMap(handlerMapping, "handlerMap", contextName, components, mappingRegistry);
+        scanSpringWebFluxHandlerMap(handlerMapping, "urlMap", contextName, components, mappingRegistry);
+    }
+
+    private static void scanSpringWebFluxHandlerMap(Object handlerMapping, String fieldName, String contextName, Map<Class<?>, List<ComponentDescriptor>> components, String registry) {
+        Object handlerMap = getFieldValueQuietly(handlerMapping, fieldName);
+        if (!(handlerMap instanceof Map)) {
+            return;
+        }
+        Map map = (Map) handlerMap;
+        for (Object entryObject : map.entrySet()) {
+            Map.Entry entry = (Map.Entry) entryObject;
+            Object handler = entry.getValue();
+            if (handler instanceof Class) {
+                add(components, (Class) handler, new ComponentDescriptor("SpringWebFlux", "Handler", registry + "." + fieldName,
+                        contextName, ((Class) handler).getName(), String.valueOf(entry.getKey()), "Spring WebFlux handler class is registered in HandlerMapping"));
+            } else if (handler != null) {
+                add(components, handler.getClass(), new ComponentDescriptor("SpringWebFlux", "Handler", registry + "." + fieldName,
+                        contextName, handler.getClass().getName(), String.valueOf(entry.getKey()), "Spring WebFlux handler object is registered in HandlerMapping"));
+            }
+        }
     }
 
     private static void scanSpringHandlerMappings(Object handlerMappings, Object applicationContext, String contextName, Map<Class<?>, List<ComponentDescriptor>> components) {
@@ -932,6 +1101,919 @@ public class RuntimeComponentScanner {
             }
         } catch (Throwable ignored) {
         }
+    }
+
+    private static void scanJetty(Class[] loadedClasses, Map<Class<?>, List<ComponentDescriptor>> components) {
+        Set<Object> contexts = findJettyContexts(loadedClasses);
+        for (Object context : contexts) {
+            String contextName = jettyContextName(context);
+            Object servletHandler = firstAvailable(context, new String[]{"getServletHandler"}, new String[]{"_servletHandler", "servletHandler"});
+            scanJettyServletHandler(servletHandler, contextName, components);
+            scanJettyContextListeners(context, contextName, components);
+            scanJettyServerCustomizers(context, contextName, components);
+            scanGenericJsr356WebSockets(context, "Jetty", contextName, components);
+        }
+        diag("jetty.context.count=" + contexts.size());
+    }
+
+    private static Set<Object> findJettyContexts(Class[] loadedClasses) {
+        Set<Object> contexts = new LinkedHashSet<Object>();
+        if (loadedClasses != null) {
+            Set<Object> loaders = identitySet();
+            for (int i = 0; i < loadedClasses.length; i++) {
+                Class clazz = loadedClasses[i];
+                if (clazz == null) {
+                    continue;
+                }
+                ClassLoader loader = null;
+                try {
+                    loader = clazz.getClassLoader();
+                } catch (Throwable ignored) {
+                }
+                if (loader == null || loaders.contains(loader) || loader.getClass().getName().indexOf("jetty") < 0) {
+                    continue;
+                }
+                loaders.add(loader);
+                collectJettyContexts(loader, contexts, identitySet(), 0);
+            }
+        }
+        Set<Thread> threads = Thread.getAllStackTraces().keySet();
+        for (Thread thread : threads) {
+            if (thread == null) {
+                continue;
+            }
+            try {
+                collectJettyContexts(thread.getContextClassLoader(), contexts, identitySet(), 0);
+            } catch (Throwable ignored) {
+            }
+            try {
+                collectJettyContexts(getFieldValue(thread, "target"), contexts, identitySet(), 0);
+            } catch (Throwable ignored) {
+            }
+        }
+        return contexts;
+    }
+
+    private static void collectJettyContexts(Object object, Set<Object> contexts, Set<Object> visited, int depth) {
+        if (object == null || depth > MAX_CONTEXT_GRAPH_DEPTH || visited.contains(object)) {
+            return;
+        }
+        visited.add(object);
+        if (isJettyContext(object)) {
+            contexts.add(object);
+        }
+        if (object instanceof Class || object instanceof String || object instanceof Number || object instanceof Boolean || object instanceof Character) {
+            return;
+        }
+        Class clazz = object.getClass();
+        if (clazz.isArray()) {
+            int length = Array.getLength(object);
+            for (int i = 0; i < length; i++) {
+                collectJettyContexts(Array.get(object, i), contexts, visited, depth + 1);
+            }
+            return;
+        }
+        if (object instanceof Map) {
+            Map map = (Map) object;
+            for (Object value : map.values()) {
+                collectJettyContexts(value, contexts, visited, depth + 1);
+            }
+            return;
+        }
+        if (object instanceof Iterable) {
+            for (Object value : (Iterable) object) {
+                collectJettyContexts(value, contexts, visited, depth + 1);
+            }
+            return;
+        }
+        if (!isJettyGraphObject(object)) {
+            return;
+        }
+        Class current = clazz;
+        while (current != null && current != Object.class) {
+            Field[] fields = current.getDeclaredFields();
+            for (int i = 0; i < fields.length; i++) {
+                Field field = fields[i];
+                if (Modifier.isStatic(field.getModifiers())) {
+                    continue;
+                }
+                try {
+                    field.setAccessible(true);
+                    collectJettyContexts(field.get(object), contexts, visited, depth + 1);
+                } catch (Throwable ignored) {
+                }
+            }
+            current = current.getSuperclass();
+        }
+    }
+
+    private static boolean isJettyGraphObject(Object object) {
+        if (object == null) {
+            return false;
+        }
+        String name = object.getClass().getName();
+        return name.startsWith("org.eclipse.jetty.")
+                || name.startsWith("org.springframework.boot.web.embedded.jetty.");
+    }
+
+    private static boolean isJettyContext(Object object) {
+        if (object == null) {
+            return false;
+        }
+        Class clazz = object.getClass();
+        while (clazz != null && clazz != Object.class) {
+            String name = clazz.getName();
+            if ("org.eclipse.jetty.webapp.WebAppContext".equals(name)
+                    || "org.eclipse.jetty.servlet.ServletContextHandler".equals(name)
+                    || "org.eclipse.jetty.server.handler.ContextHandler".equals(name)) {
+                return true;
+            }
+            clazz = clazz.getSuperclass();
+        }
+        return false;
+    }
+
+    private static void scanJettyServletHandler(Object servletHandler, String contextName, Map<Class<?>, List<ComponentDescriptor>> components) {
+        if (servletHandler == null) {
+            return;
+        }
+        Object filters = firstAvailable(servletHandler, new String[]{"getFilters"}, new String[]{"_filters", "filters"});
+        for (Object holder : valuesOf(filters)) {
+            Class filterClass = holderClass(holder, "getFilter", new String[]{"_filter", "filter"}, new String[]{"getHeldClass"}, new String[]{"_class", "heldClass"});
+            if (filterClass != null) {
+                String name = holderName(holder);
+                add(components, filterClass, new ComponentDescriptor("Jetty", "Filter", "ServletHandler.filters",
+                        contextName, name, jettyFilterMappings(servletHandler, name), "Jetty FilterHolder is registered in ServletHandler"));
+            }
+        }
+        Object servlets = firstAvailable(servletHandler, new String[]{"getServlets"}, new String[]{"_servlets", "servlets"});
+        for (Object holder : valuesOf(servlets)) {
+            Class servletClass = holderClass(holder, "getServlet", new String[]{"_servlet", "servlet"}, new String[]{"getHeldClass"}, new String[]{"_class", "heldClass"});
+            if (servletClass != null) {
+                String name = holderName(holder);
+                add(components, servletClass, new ComponentDescriptor("Jetty", "Servlet", "ServletHandler.servlets",
+                        contextName, name, jettyServletMappings(servletHandler, name), "Jetty ServletHolder is registered in ServletHandler"));
+                scanSpringMvcFromServlet(firstAvailable(holder, new String[]{"getServlet"}, new String[]{"_servlet", "servlet"}), contextName, components);
+                scanSpringWebFluxFromServlet(firstAvailable(holder, new String[]{"getServlet"}, new String[]{"_servlet", "servlet"}), contextName, components);
+            }
+        }
+        Object listeners = firstAvailable(servletHandler, new String[]{"getListeners"}, new String[]{"_listeners", "listeners", "_eventListeners"});
+        addJettyListeners(listeners, contextName, components, "ServletHandler.listeners");
+    }
+
+    private static void scanJettyContextListeners(Object context, String contextName, Map<Class<?>, List<ComponentDescriptor>> components) {
+        Object listeners = firstAvailable(context, new String[]{"getEventListeners"}, new String[]{"_eventListeners", "eventListeners", "_listeners", "listeners"});
+        addJettyListeners(listeners, contextName, components, "ContextHandler.eventListeners");
+        Object servletContext = firstAvailable(context, new String[]{"getServletContext"}, new String[]{"_scontext", "servletContext"});
+        Object contextListeners = firstAvailable(servletContext, new String[]{"getEventListeners"}, new String[]{"_eventListeners", "eventListeners", "_listeners", "listeners"});
+        addJettyListeners(contextListeners, contextName, components, "ServletContextHandler.context.eventListeners");
+    }
+
+    private static void addJettyListeners(Object listeners, String contextName, Map<Class<?>, List<ComponentDescriptor>> components, String registry) {
+        int index = 0;
+        for (Object listener : valuesOf(listeners)) {
+            if (listener == null) {
+                index += 1;
+                continue;
+            }
+            Class listenerClass = holderClass(listener, "getListener", new String[]{"_listener", "listener"}, new String[]{"getHeldClass"}, new String[]{"_class", "heldClass"});
+            if (listenerClass == null && listener.getClass().getName().indexOf("ListenerHolder") < 0) {
+                listenerClass = listener.getClass();
+            }
+            if (listenerClass != null) {
+                add(components, listenerClass, new ComponentDescriptor("Jetty", "Listener", registry,
+                        contextName, holderName(listener), "#" + index, "Jetty Listener is registered in ServletHandler"));
+            }
+            index += 1;
+        }
+    }
+
+    private static void scanJettyServerCustomizers(Object context, String contextName, Map<Class<?>, List<ComponentDescriptor>> components) {
+        Object server = firstAvailable(context, new String[]{"getServer"}, new String[]{"_server", "server"});
+        if (server == null) {
+            return;
+        }
+        Object connectors = firstAvailable(server, new String[]{"getConnectors"}, new String[]{"_connectors", "connectors"});
+        int connectorIndex = 0;
+        for (Object connector : valuesOf(connectors)) {
+            scanJettyConnectorCustomizers(connector, contextName, components, "server.connectors#" + connectorIndex);
+            connectorIndex += 1;
+        }
+    }
+
+    private static void scanJettyConnectorCustomizers(Object connector, String contextName, Map<Class<?>, List<ComponentDescriptor>> components, String registry) {
+        if (connector == null) {
+            return;
+        }
+        Object factories = firstAvailable(connector, new String[]{"getConnectionFactories"}, new String[]{"_factories", "factories", "_connectionFactories", "connectionFactories"});
+        int factoryIndex = 0;
+        for (Object factory : valuesOf(factories)) {
+            Object configuration = firstAvailable(factory, new String[]{"getHttpConfiguration"}, new String[]{"_config", "config", "_httpConfiguration", "httpConfiguration"});
+            scanJettyHttpConfigurationCustomizers(configuration, contextName, components, registry + ".connectionFactories#" + factoryIndex);
+            factoryIndex += 1;
+        }
+        Object configuration = firstAvailable(connector, new String[]{"getHttpConfiguration"}, new String[]{"_config", "config", "_httpConfiguration", "httpConfiguration"});
+        scanJettyHttpConfigurationCustomizers(configuration, contextName, components, registry);
+    }
+
+    private static void scanJettyHttpConfigurationCustomizers(Object configuration, String contextName, Map<Class<?>, List<ComponentDescriptor>> components, String registry) {
+        if (configuration == null || configuration.getClass().getName().indexOf("HttpConfiguration") < 0) {
+            return;
+        }
+        Object customizers = firstAvailable(configuration, new String[]{"getCustomizers"}, new String[]{"_customizers", "customizers"});
+        int index = 0;
+        for (Object customizer : valuesOf(customizers)) {
+            if (customizer != null) {
+                ComponentDescriptor descriptor = new ComponentDescriptor("Jetty", "Customizer", registry + ".HttpConfiguration.customizers",
+                        contextName, customizer.getClass().getName(), "#" + index, "Jetty HttpConfiguration customizer is registered in Connector");
+                descriptor.strong = true;
+                add(components, customizer.getClass(), descriptor);
+            }
+            index += 1;
+        }
+    }
+
+    private static String jettyFilterMappings(Object servletHandler, String name) {
+        return jettyMappings(servletHandler, name, new String[]{"getFilterMappings"}, new String[]{"_filterMappings", "filterMappings"});
+    }
+
+    private static String jettyServletMappings(Object servletHandler, String name) {
+        return jettyMappings(servletHandler, name, new String[]{"getServletMappings"}, new String[]{"_servletMappings", "servletMappings"});
+    }
+
+    private static String jettyMappings(Object servletHandler, String name, String[] methods, String[] fields) {
+        List<String> values = new ArrayList<String>();
+        Object mappings = firstAvailable(servletHandler, methods, fields);
+        for (Object mapping : valuesOf(mappings)) {
+            String currentName = safeString(firstAvailable(mapping, new String[]{"getFilterName", "getServletName"}, new String[]{"_filterName", "_servletName", "filterName", "servletName"}));
+            if (name != null && name.length() > 0 && !name.equals(currentName)) {
+                continue;
+            }
+            appendArrayValues(values, firstAvailable(mapping, new String[]{"getPathSpecs", "getPathSpec"}, new String[]{"_pathSpecs", "_pathSpec", "pathSpecs", "pathSpec"}));
+            Object path = firstAvailable(mapping, new String[]{"getPathSpec"}, new String[]{"_pathSpec", "pathSpec"});
+            if (path != null && !path.getClass().isArray()) {
+                values.add(String.valueOf(path));
+            }
+        }
+        return join(values);
+    }
+
+    private static String jettyContextName(Object context) {
+        Object path = firstAvailable(context, new String[]{"getContextPath"}, new String[]{"_contextPath", "contextPath"});
+        String className = context == null ? "" : context.getClass().getName();
+        String value = safeString(path);
+        return value.length() == 0 ? className + "(/)" : className + "(" + value + ")";
+    }
+
+    private static void scanUndertow(Class[] loadedClasses, Map<Class<?>, List<ComponentDescriptor>> components) {
+        Set<Object> deployments = findUndertowDeployments(loadedClasses);
+        for (Object deployment : deployments) {
+            scanUndertowDeployment(deployment, components);
+        }
+        diag("undertow.deployment.count=" + deployments.size());
+    }
+
+    private static Set<Object> findUndertowDeployments(Class[] loadedClasses) {
+        Set<Object> deployments = new LinkedHashSet<Object>();
+        Set<Thread> threads = Thread.getAllStackTraces().keySet();
+        for (Thread thread : threads) {
+            if (thread == null) {
+                continue;
+            }
+            try {
+                collectUndertowDeployments(thread.getContextClassLoader(), deployments, identitySet(), 0);
+            } catch (Throwable ignored) {
+            }
+            try {
+                collectUndertowDeployments(getFieldValue(thread, "target"), deployments, identitySet(), 0);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (loadedClasses != null) {
+            Set<Object> loaders = identitySet();
+            for (int i = 0; i < loadedClasses.length; i++) {
+                Class clazz = loadedClasses[i];
+                if (clazz == null) {
+                    continue;
+                }
+                ClassLoader loader = null;
+                try {
+                    loader = clazz.getClassLoader();
+                } catch (Throwable ignored) {
+                }
+                if (loader == null || loaders.contains(loader)) {
+                    continue;
+                }
+                loaders.add(loader);
+                collectUndertowDeployments(loader, deployments, identitySet(), 0);
+            }
+        }
+        return deployments;
+    }
+
+    private static void collectUndertowDeployments(Object object, Set<Object> deployments, Set<Object> visited, int depth) {
+        if (object == null || depth > MAX_CONTEXT_GRAPH_DEPTH || visited.contains(object)) {
+            return;
+        }
+        visited.add(object);
+        if (isUndertowDeploymentObject(object)) {
+            deployments.add(object);
+        }
+        if (object instanceof Class || object instanceof String || object instanceof Number || object instanceof Boolean || object instanceof Character) {
+            return;
+        }
+        Class clazz = object.getClass();
+        if (clazz.isArray()) {
+            int length = Array.getLength(object);
+            for (int i = 0; i < length; i++) {
+                collectUndertowDeployments(Array.get(object, i), deployments, visited, depth + 1);
+            }
+            return;
+        }
+        if (object instanceof Map) {
+            Map map = (Map) object;
+            for (Object value : map.values()) {
+                collectUndertowDeployments(value, deployments, visited, depth + 1);
+            }
+            return;
+        }
+        if (object instanceof Iterable) {
+            for (Object value : (Iterable) object) {
+                collectUndertowDeployments(value, deployments, visited, depth + 1);
+            }
+            return;
+        }
+        if (!isUndertowGraphObject(object)) {
+            return;
+        }
+        Class current = clazz;
+        while (current != null && current != Object.class) {
+            Field[] fields = current.getDeclaredFields();
+            for (int i = 0; i < fields.length; i++) {
+                Field field = fields[i];
+                if (Modifier.isStatic(field.getModifiers())) {
+                    continue;
+                }
+                try {
+                    field.setAccessible(true);
+                    collectUndertowDeployments(field.get(object), deployments, visited, depth + 1);
+                } catch (Throwable ignored) {
+                }
+            }
+            current = current.getSuperclass();
+        }
+    }
+
+    private static boolean isUndertowGraphObject(Object object) {
+        if (object == null) {
+            return false;
+        }
+        String name = object.getClass().getName();
+        return name.startsWith("io.undertow.")
+                || name.startsWith("org.xnio.")
+                || name.startsWith("org.springframework.boot.web.embedded.undertow.");
+    }
+
+    private static boolean isUndertowDeploymentObject(Object object) {
+        if (object == null) {
+            return false;
+        }
+        String name = object.getClass().getName();
+        return "io.undertow.servlet.core.DeploymentImpl".equals(name)
+                || "io.undertow.servlet.spec.ServletContextImpl".equals(name)
+                || "io.undertow.servlet.api.DeploymentInfo".equals(name);
+    }
+
+    private static void scanUndertowDeployment(Object deployment, Map<Class<?>, List<ComponentDescriptor>> components) {
+        Object deploymentInfo = deployment;
+        Object value = firstAvailable(deployment, new String[]{"getDeploymentInfo"}, new String[]{"deploymentInfo"});
+        if (value != null) {
+            deploymentInfo = value;
+        }
+        String contextName = undertowContextName(deployment, deploymentInfo);
+        scanUndertowInfoMap(deploymentInfo, "filters", "Filter", contextName, components);
+        scanUndertowInfoMap(deploymentInfo, "servlets", "Servlet", contextName, components);
+        scanUndertowInfoList(deploymentInfo, "listeners", "Listener", contextName, components);
+        scanUndertowManagedObjects(deployment, contextName, components);
+    }
+
+    private static void scanUndertowInfoMap(Object deploymentInfo, String fieldName, String type, String contextName, Map<Class<?>, List<ComponentDescriptor>> components) {
+        Object infos = firstAvailable(deploymentInfo, new String[]{"get" + capitalize(fieldName)}, new String[]{fieldName});
+        if (infos instanceof Map) {
+            Map map = (Map) infos;
+            for (Object entryObject : map.entrySet()) {
+                Map.Entry entry = (Map.Entry) entryObject;
+                addUndertowInfo(entry.getValue(), type, contextName, String.valueOf(entry.getKey()), components);
+            }
+            return;
+        }
+        for (Object info : valuesOf(infos)) {
+            addUndertowInfo(info, type, contextName, "", components);
+        }
+    }
+
+    private static void scanUndertowInfoList(Object deploymentInfo, String fieldName, String type, String contextName, Map<Class<?>, List<ComponentDescriptor>> components) {
+        Object infos = firstAvailable(deploymentInfo, new String[]{"get" + capitalize(fieldName)}, new String[]{fieldName});
+        for (Object info : valuesOf(infos)) {
+            addUndertowInfo(info, type, contextName, "", components);
+        }
+    }
+
+    private static void addUndertowInfo(Object info, String type, String contextName, String fallbackName, Map<Class<?>, List<ComponentDescriptor>> components) {
+        if (info == null) {
+            return;
+        }
+        Class clazz = infoClass(info, type);
+        if (clazz == null) {
+            return;
+        }
+        String name = infoName(info, fallbackName);
+        String mapping = infoMappings(info);
+        add(components, clazz, new ComponentDescriptor("Undertow", type, "DeploymentInfo." + type.toLowerCase() + "s",
+                contextName, name, mapping, "Undertow " + type + " is registered in DeploymentInfo"));
+    }
+
+    private static void scanUndertowManagedObjects(Object deployment, String contextName, Map<Class<?>, List<ComponentDescriptor>> components) {
+        Object servlets = firstAvailable(deployment, new String[]{"getServlets"}, new String[]{"servlets"});
+        if (servlets instanceof Map) {
+            Map map = (Map) servlets;
+            for (Object entryObject : map.entrySet()) {
+                Map.Entry entry = (Map.Entry) entryObject;
+                Object servlet = firstAvailable(entry.getValue(), new String[]{"getServlet"}, new String[]{"servlet", "instance"});
+                if (servlet != null) {
+                    add(components, servlet.getClass(), new ComponentDescriptor("Undertow", "Servlet", "Deployment.servlets",
+                            contextName, String.valueOf(entry.getKey()), "", "Undertow managed Servlet instance is registered in Deployment"));
+                    scanSpringMvcFromServlet(servlet, contextName, components);
+                    scanSpringWebFluxFromServlet(servlet, contextName, components);
+                }
+            }
+        }
+        Object filters = firstAvailable(deployment, new String[]{"getFilters"}, new String[]{"filters"});
+        if (filters instanceof Map) {
+            Map map = (Map) filters;
+            for (Object entryObject : map.entrySet()) {
+                Map.Entry entry = (Map.Entry) entryObject;
+                Object filter = firstAvailable(entry.getValue(), new String[]{"getFilter"}, new String[]{"filter", "instance"});
+                if (filter != null) {
+                    add(components, filter.getClass(), new ComponentDescriptor("Undertow", "Filter", "Deployment.filters",
+                            contextName, String.valueOf(entry.getKey()), "", "Undertow managed Filter instance is registered in Deployment"));
+                }
+            }
+        }
+    }
+
+    private static Class infoClass(Object info, String type) {
+        if (info == null) {
+            return null;
+        }
+        Object value = null;
+        if ("Filter".equals(type)) {
+            value = firstAvailable(info, new String[]{"getFilterClass"}, new String[]{"filterClass", "clazz"});
+        } else if ("Servlet".equals(type)) {
+            value = firstAvailable(info, new String[]{"getServletClass"}, new String[]{"servletClass", "clazz"});
+        } else if ("Listener".equals(type)) {
+            value = firstAvailable(info, new String[]{"getListenerClass"}, new String[]{"listenerClass", "clazz"});
+        }
+        return value instanceof Class ? (Class) value : null;
+    }
+
+    private static String infoName(Object info, String fallback) {
+        Object value = firstAvailable(info, new String[]{"getName"}, new String[]{"name"});
+        String name = safeString(value);
+        return name.length() == 0 ? safeString(fallback) : name;
+    }
+
+    private static String infoMappings(Object info) {
+        List<String> values = new ArrayList<String>();
+        Object mappings = firstAvailable(info, new String[]{"getMappings", "getUrlMappings"}, new String[]{"mappings", "urlMappings"});
+        appendValues(values, mappings);
+        return join(values);
+    }
+
+    private static String undertowContextName(Object deployment, Object deploymentInfo) {
+        Object path = firstAvailable(deploymentInfo, new String[]{"getContextPath"}, new String[]{"contextPath"});
+        if (path == null) {
+            path = firstAvailable(deployment, new String[]{"getContextPath"}, new String[]{"contextPath"});
+        }
+        String className = deployment == null ? "" : deployment.getClass().getName();
+        String value = safeString(path);
+        return value.length() == 0 ? className + "(/)" : className + "(" + value + ")";
+    }
+
+    private static void scanNetty(Class[] loadedClasses, Map<Class<?>, List<ComponentDescriptor>> components) {
+        Set<Object> visited = identitySet();
+        Set<Thread> threads = Thread.getAllStackTraces().keySet();
+        for (Thread thread : threads) {
+            if (thread == null) {
+                continue;
+            }
+            String threadClassName = thread.getClass().getName();
+            String threadName = thread.getName();
+            if (isNettyName(threadClassName) || isNettyThreadName(threadName)) {
+                collectNettyRuntimeObjects(thread, components, visited, 0);
+                collectNettyRuntimeObjects(getFieldValueQuietly(thread, "target"), components, visited, 0);
+            }
+            try {
+                Object loader = thread.getContextClassLoader();
+                collectNettyRuntimeObjects(loader, components, visited, 0);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (loadedClasses != null) {
+            Set<Object> loaders = identitySet();
+            for (int i = 0; i < loadedClasses.length; i++) {
+                Class clazz = loadedClasses[i];
+                if (clazz == null) {
+                    continue;
+                }
+                ClassLoader loader = null;
+                try {
+                    loader = clazz.getClassLoader();
+                } catch (Throwable ignored) {
+                }
+                if (loader != null && !loaders.contains(loader)) {
+                    loaders.add(loader);
+                    collectNettyRuntimeObjects(loader, components, visited, 0);
+                }
+            }
+        }
+    }
+
+    private static void collectNettyRuntimeObjects(Object object, Map<Class<?>, List<ComponentDescriptor>> components, Set<Object> visited, int depth) {
+        if (object == null || depth > MAX_CONTEXT_GRAPH_DEPTH || visited.contains(object)) {
+            return;
+        }
+        visited.add(object);
+        if (object instanceof Class || object instanceof String || object instanceof Number || object instanceof Boolean || object instanceof Character) {
+            return;
+        }
+        Class clazz = object.getClass();
+        if (implementsInterface(clazz, "reactor.netty.ChannelPipelineConfigurer")) {
+            scanNettyPipelineConfigurer(object, components, "ReactorNetty.doOnChannelInit");
+        }
+        if (implementsInterface(clazz, "io.netty.channel.ChannelPipeline") || clazz.getName().indexOf("DefaultChannelPipeline") >= 0) {
+            scanNettyPipeline(object, components);
+        }
+        if (clazz.isArray()) {
+            int length = Array.getLength(object);
+            for (int i = 0; i < length; i++) {
+                collectNettyRuntimeObjects(Array.get(object, i), components, visited, depth + 1);
+            }
+            return;
+        }
+        if (object instanceof Map) {
+            Map map = (Map) object;
+            for (Object value : map.values()) {
+                collectNettyRuntimeObjects(value, components, visited, depth + 1);
+            }
+            return;
+        }
+        if (object instanceof Iterable) {
+            for (Object value : (Iterable) object) {
+                collectNettyRuntimeObjects(value, components, visited, depth + 1);
+            }
+            return;
+        }
+        if (!isNettyGraphObject(object)) {
+            return;
+        }
+        Class current = clazz;
+        while (current != null && current != Object.class) {
+            Field[] fields = current.getDeclaredFields();
+            for (int i = 0; i < fields.length; i++) {
+                Field field = fields[i];
+                if (Modifier.isStatic(field.getModifiers())) {
+                    continue;
+                }
+                try {
+                    field.setAccessible(true);
+                    Object value = field.get(object);
+                    if ("doOnChannelInit".equals(field.getName())) {
+                        scanNettyPipelineConfigurer(value, components, objectId(object) + "." + field.getName());
+                    }
+                    collectNettyRuntimeObjects(value, components, visited, depth + 1);
+                } catch (Throwable ignored) {
+                }
+            }
+            current = current.getSuperclass();
+        }
+    }
+
+    private static void scanNettyPipelineConfigurer(Object configurer, Map<Class<?>, List<ComponentDescriptor>> components, String registry) {
+        if (configurer == null) {
+            return;
+        }
+        Class clazz = configurer.getClass();
+        if (!implementsInterface(clazz, "reactor.netty.ChannelPipelineConfigurer")) {
+            return;
+        }
+        ComponentDescriptor descriptor = new ComponentDescriptor("ReactorNetty", "PipelineConfigurer", registry,
+                objectId(configurer), clazz.getName(), "", "Reactor Netty ChannelPipelineConfigurer is registered");
+        descriptor.strong = noCodeSource(clazz);
+        add(components, clazz, descriptor);
+        scanNettyConfigurerHandlerClasses(configurer, components, registry + ".handlerClass", identitySet(), 0);
+    }
+
+    private static void scanNettyConfigurerHandlerClasses(Object object, Map<Class<?>, List<ComponentDescriptor>> components, String registry, Set<Object> visited, int depth) {
+        if (object == null || depth > 4 || visited.contains(object)) {
+            return;
+        }
+        visited.add(object);
+        if (object instanceof Class) {
+            Class clazz = (Class) object;
+            if (implementsInterface(clazz, "io.netty.channel.ChannelHandler")) {
+                ComponentDescriptor descriptor = new ComponentDescriptor("Netty", "ChannelHandler", registry,
+                        "PipelineConfigurer", clazz.getName(), "", "Netty ChannelHandler class is referenced by PipelineConfigurer");
+                descriptor.strong = noCodeSource(clazz);
+                add(components, clazz, descriptor);
+            }
+            return;
+        }
+        if (object instanceof String || object instanceof Number || object instanceof Boolean || object instanceof Character) {
+            return;
+        }
+        Class clazz = object.getClass();
+        if (implementsInterface(clazz, "io.netty.channel.ChannelHandler")) {
+            ComponentDescriptor descriptor = new ComponentDescriptor("Netty", "ChannelHandler", registry,
+                    "PipelineConfigurer", clazz.getName(), "", "Netty ChannelHandler instance is referenced by PipelineConfigurer");
+            descriptor.strong = noCodeSource(clazz);
+            add(components, clazz, descriptor);
+            return;
+        }
+        if (clazz.isArray()) {
+            int length = Array.getLength(object);
+            for (int i = 0; i < length; i++) {
+                scanNettyConfigurerHandlerClasses(Array.get(object, i), components, registry, visited, depth + 1);
+            }
+            return;
+        }
+        if (object instanceof Map) {
+            Map map = (Map) object;
+            for (Object value : map.values()) {
+                scanNettyConfigurerHandlerClasses(value, components, registry, visited, depth + 1);
+            }
+            return;
+        }
+        if (object instanceof Iterable) {
+            for (Object value : (Iterable) object) {
+                scanNettyConfigurerHandlerClasses(value, components, registry, visited, depth + 1);
+            }
+            return;
+        }
+        if (!isNettyGraphObject(object) && !implementsInterface(clazz, "reactor.netty.ChannelPipelineConfigurer")) {
+            return;
+        }
+        Class current = clazz;
+        while (current != null && current != Object.class) {
+            Field[] fields = current.getDeclaredFields();
+            for (int i = 0; i < fields.length; i++) {
+                Field field = fields[i];
+                if (Modifier.isStatic(field.getModifiers())) {
+                    continue;
+                }
+                try {
+                    field.setAccessible(true);
+                    scanNettyConfigurerHandlerClasses(field.get(object), components, registry + "." + field.getName(), visited, depth + 1);
+                } catch (Throwable ignored) {
+                }
+            }
+            current = current.getSuperclass();
+        }
+    }
+
+    private static void scanNettyPipeline(Object pipeline, Map<Class<?>, List<ComponentDescriptor>> components) {
+        if (pipeline == null) {
+            return;
+        }
+        Object handlerMap = invokeQuietly(pipeline, "toMap");
+        if (handlerMap instanceof Map) {
+            Map map = (Map) handlerMap;
+            for (Object entryObject : map.entrySet()) {
+                Map.Entry entry = (Map.Entry) entryObject;
+                addNettyPipelineHandler(entry.getValue(), safeString(entry.getKey()), pipeline, components);
+            }
+            return;
+        }
+        Object names = invokeQuietly(pipeline, "names");
+        for (Object name : valuesOf(names)) {
+            Object handler = null;
+            try {
+                handler = invoke(pipeline, "get", new Class[]{String.class}, new Object[]{String.valueOf(name)});
+            } catch (Throwable ignored) {
+            }
+            addNettyPipelineHandler(handler, safeString(name), pipeline, components);
+        }
+    }
+
+    private static void addNettyPipelineHandler(Object handler, String name, Object pipeline, Map<Class<?>, List<ComponentDescriptor>> components) {
+        if (handler == null || !implementsInterface(handler.getClass(), "io.netty.channel.ChannelHandler")) {
+            return;
+        }
+        ComponentDescriptor descriptor = new ComponentDescriptor("Netty", "ChannelHandler", "ChannelPipeline",
+                objectId(pipeline), handler.getClass().getName(), name, "Netty ChannelHandler is registered in ChannelPipeline");
+        descriptor.strong = noCodeSource(handler.getClass());
+        add(components, handler.getClass(), descriptor);
+    }
+
+    private static boolean isNettyGraphObject(Object object) {
+        if (object == null) {
+            return false;
+        }
+        String name = object.getClass().getName();
+        return isNettyName(name)
+                || name.startsWith("org.springframework.boot.web.embedded.netty.");
+    }
+
+    private static boolean isNettyName(String name) {
+        return name != null && (name.startsWith("io.netty.") || name.startsWith("reactor.netty."));
+    }
+
+    private static boolean isNettyThreadName(String name) {
+        return name != null && (name.indexOf("reactor-http") >= 0 || name.indexOf("Netty") >= 0 || name.indexOf("netty") >= 0);
+    }
+
+    private static String objectId(Object object) {
+        return object == null ? "" : object.getClass().getName() + "@" + Integer.toHexString(System.identityHashCode(object));
+    }
+
+    private static void scanGenericJsr356WebSockets(Object context, String containerName, String contextName, Map<Class<?>, List<ComponentDescriptor>> components) {
+        Object servletContext = null;
+        try {
+            servletContext = invoke(context, "getServletContext", null, null);
+        } catch (Throwable ignored) {
+        }
+        if (servletContext == null) {
+            return;
+        }
+        Object container = getServletContextAttribute(servletContext, "javax.websocket.server.ServerContainer");
+        if (container == null) {
+            container = getServletContextAttribute(servletContext, "jakarta.websocket.server.ServerContainer");
+        }
+        if (container == null) {
+            return;
+        }
+        scanGenericEndpointMap(container, containerName, contextName, components);
+    }
+
+    private static void scanGenericEndpointMap(Object container, String containerName, String contextName, Map<Class<?>, List<ComponentDescriptor>> components) {
+        String[] fields = new String[]{"configExactMatchMap", "configTemplateMatchMap", "endpointConfigs", "scannedClassMap", "endpoints"};
+        for (int i = 0; i < fields.length; i++) {
+            Object value = getFieldValueQuietly(container, fields[i]);
+            scanGenericEndpointValues(value, containerName, "ServerContainer." + fields[i], contextName, components);
+        }
+    }
+
+    private static void scanGenericEndpointValues(Object value, String containerName, String registry, String contextName, Map<Class<?>, List<ComponentDescriptor>> components) {
+        if (value instanceof Map) {
+            Map map = (Map) value;
+            for (Object entryObject : map.entrySet()) {
+                Map.Entry entry = (Map.Entry) entryObject;
+                Object endpoint = entry.getValue();
+                Class endpointClass = endpointClass(endpoint);
+                if (endpointClass == null) {
+                    endpointClass = endpointClass(getFieldValueQuietly(endpoint, "config"));
+                }
+                if (endpointClass != null) {
+                    add(components, endpointClass, new ComponentDescriptor(containerName, "WebSocket", registry,
+                            contextName, endpointClass.getName(), String.valueOf(entry.getKey()), "JSR356 WebSocket endpoint is registered in ServerContainer"));
+                }
+            }
+            return;
+        }
+        for (Object endpoint : valuesOf(value)) {
+            Class endpointClass = endpointClass(endpoint);
+            if (endpointClass != null) {
+                add(components, endpointClass, new ComponentDescriptor(containerName, "WebSocket", registry,
+                        contextName, endpointClass.getName(), endpointPath(endpoint), "JSR356 WebSocket endpoint is registered in ServerContainer"));
+            }
+        }
+    }
+
+    private static Object firstAvailable(Object object, String[] methods, String[] fields) {
+        if (object == null) {
+            return null;
+        }
+        if (methods != null) {
+            for (int i = 0; i < methods.length; i++) {
+                Object value = invokeQuietly(object, methods[i]);
+                if (value != null) {
+                    return value;
+                }
+            }
+        }
+        if (fields != null) {
+            for (int i = 0; i < fields.length; i++) {
+                Object value = getFieldValueQuietly(object, fields[i]);
+                if (value != null) {
+                    return value;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static List<Object> valuesOf(Object value) {
+        List<Object> values = new ArrayList<Object>();
+        if (value == null) {
+            return values;
+        }
+        if (value.getClass().isArray()) {
+            int length = Array.getLength(value);
+            for (int i = 0; i < length; i++) {
+                Object item = Array.get(value, i);
+                if (item != null) {
+                    values.add(item);
+                }
+            }
+            return values;
+        }
+        if (value instanceof Map) {
+            values.addAll(((Map) value).values());
+            return values;
+        }
+        if (value instanceof Iterable) {
+            for (Object item : (Iterable) value) {
+                if (item != null) {
+                    values.add(item);
+                }
+            }
+            return values;
+        }
+        values.add(value);
+        return values;
+    }
+
+    private static Class holderClass(Object holder, String instanceGetter, String[] instanceFields, String[] classGetters, String[] classFields) {
+        if (holder == null) {
+            return null;
+        }
+        Object clazz = firstAvailable(holder, classGetters, classFields);
+        if (clazz instanceof Class) {
+            return (Class) clazz;
+        }
+        Object className = firstAvailable(holder, new String[]{"getClassName", "getHeldClassName"}, new String[]{"_className", "className", "heldClassName"});
+        if (className != null) {
+            return loadWith(holder.getClass().getClassLoader(), String.valueOf(className));
+        }
+        Object instance = firstAvailable(holder, null, instanceFields);
+        if (instance == null && instanceGetter != null && instanceGetter.length() > 0) {
+            instance = invokeQuietly(holder, instanceGetter);
+        }
+        if (instance != null) {
+            return instance.getClass();
+        }
+        return null;
+    }
+
+    private static String holderName(Object holder) {
+        Object value = firstAvailable(holder, new String[]{"getName"}, new String[]{"_name", "name"});
+        return safeString(value);
+    }
+
+    private static void addGenericListeners(String containerName, Object listeners, String contextName, Map<Class<?>, List<ComponentDescriptor>> components, String registry) {
+        int index = 0;
+        for (Object listener : valuesOf(listeners)) {
+            if (listener != null) {
+                add(components, listener.getClass(), new ComponentDescriptor(containerName, "Listener", registry,
+                        contextName, listener.getClass().getName(), "#" + index, containerName + " Listener instance is registered"));
+            }
+            index += 1;
+        }
+    }
+
+    private static void appendValues(List<String> values, Object source) {
+        if (source == null) {
+            return;
+        }
+        if (source.getClass().isArray()) {
+            appendArrayValues(values, source);
+            return;
+        }
+        if (source instanceof Iterable) {
+            for (Object value : (Iterable) source) {
+                if (value != null) {
+                    values.add(String.valueOf(value));
+                }
+            }
+            return;
+        }
+        if (source instanceof Map) {
+            Map map = (Map) source;
+            for (Object key : map.keySet()) {
+                if (key != null) {
+                    values.add(String.valueOf(key));
+                }
+            }
+            return;
+        }
+        values.add(String.valueOf(source));
+    }
+
+    private static String capitalize(String value) {
+        if (value == null || value.length() == 0) {
+            return "";
+        }
+        return Character.toUpperCase(value.charAt(0)) + value.substring(1);
     }
 
     private static Class loadWith(ClassLoader loader, String className) {

@@ -42,15 +42,15 @@ public class WebShellProfile {
             confidence = "high";
             add(reasons, "AES + md5 response wrapper");
             add(reasons, "static payload class cache");
-            add(reasons, "equals-chain with ByteArrayOutputStream/request/bytes");
+            add(reasons, "payload equals-chain with request/context and encrypted bytes");
         } else if (behinder(source)) {
             type = "Behinder-like";
             confidence = "high";
             add(reasons, "AES decrypts request body");
             add(reasons, "session attribute u stores password/key");
             add(reasons, "payload receives request/response/session map");
-        } else if (suo5(source, className)) {
-            type = "suo5-like";
+        } else if (suo5v2Loader(source, className)) {
+            type = "suo5v2-like embedded proxy loader";
             confidence = has(source, "suo5") ? "high" : "medium";
             add(reasons, "embedded gzip/base64 second stage");
             add(reasons, "static class cache and equals(request,response)");
@@ -60,6 +60,18 @@ public class WebShellProfile {
             add(reasons, "WebSocket ByteBuffer tunnel");
             add(reasons, "AsynchronousSocketChannel connect/read/write");
             add(reasons, "HTTP CONNECT response markers");
+        } else if (suo5WebFluxProxy(source, className)) {
+            type = "suo5-like WebFlux proxy/tunnel";
+            confidence = "high";
+            add(reasons, "WebFlux WebFilter entry");
+            add(reasons, "Reactor Netty TcpClient forwarding");
+            add(reasons, "custom binary frame markers");
+        } else if (suo5ClassicProxy(source, className)) {
+            type = "suo5-like servlet proxy/tunnel";
+            confidence = "high";
+            add(reasons, "header-gated streaming proxy protocol");
+            add(reasons, "application/plain and application/octet-stream modes");
+            add(reasons, "custom ac/dt/h/p/id binary frame markers");
         } else if (neoreGeorg(source)) {
             type = "NeoreGeorg-like";
             confidence = "medium";
@@ -118,17 +130,23 @@ public class WebShellProfile {
     }
 
     private static boolean godzilla(String s) {
+        boolean payloadLoader = has(s, "payload") && (has(s, "defineClass") || has(s, "reflectionDefineClass"));
+        boolean equalsChain = has(s, "ByteArrayOutputStream") && has(s, ".equals(")
+                && (has(s, "equals(data)") || has(s, "equals(bytes)") || has(s, "equals(arrOut)")
+                || has(s, "equals(byteArrayOutputStream)"));
+        boolean entryShape = hasAny(s, "HttpServletRequest", "ServerWebExchange", "ChannelHandlerContext",
+                "MessageHandler.Whole<ByteBuffer>", "DubboService");
         return has(s, "Cipher.getInstance(\"AES\")") && has(s, "md5.substring(0, 16)")
                 && has(s, "md5.substring(16)") && has(s, "ByteArrayOutputStream")
-                && has(s, "payload") && has(s, "equals(byteArrayOutputStream)")
-                && has(s, "equals(httpServletRequest)");
+                && payloadLoader && equalsChain && entryShape;
     }
 
     private static boolean behinder(String s) {
         return has(s, "Cipher.getInstance(\"AES\")") && has(s, "setAttribute(\"u\"")
-                && has(s, "getReader().readLine()") && has(s, "HashMap")
+                && hasAny(s, "getReader().readLine()", "readLine()") && has(s, "HashMap")
                 && has(s, "request") && has(s, "response") && has(s, "session")
-                && has(s, "equals(hashMap)");
+                && has(s, "defineClass") && has(s, "newInstance") && has(s, ".equals(")
+                && !has(s, "md5.substring");
     }
 
     private static boolean antSword(String s) {
@@ -140,14 +158,14 @@ public class WebShellProfile {
 
     private static boolean neoreGeorg(String s) {
         return has(s, "namespace") && has(s, "base64Bytes") && has(s, "hello")
-                && has(s, "gzipDecompress") && has(s, "getResponseFromRequest")
-                && has(s, "equals(arrobject)");
+                && has(s, "gzipDecompress") && has(s, "defineClass")
+                && hasAny(s, "equals(arrobject)", "equals(args)", "equals(map)");
     }
 
-    private static boolean suo5(String s, String className) {
-        return (has(s, "suo5") || has(className, "suo5")) && has(s, "GZipBase64")
+    private static boolean suo5v2Loader(String s, String className) {
+        return (has(s, "suo5V2GZipBase64") || has(s, "Suo5v2") || has(className, "Suo5v2"))
                 && has(s, "gzipDecompress") && has(s, "defineClass")
-                && has(s, "equals(new Object[]{httpServletRequest, httpServletResponse})");
+                && has(s, "newInstance") && has(s, "equals(new Object[]{request, response})");
     }
 
     private static boolean websocketProxy(String s) {
@@ -156,9 +174,31 @@ public class WebShellProfile {
                 && has(s, "HTTP/1.1 200 Connection Established") && has(s, "sendBinary");
     }
 
+    private static boolean suo5WebFluxProxy(String s, String className) {
+        return (has(s, "implements WebFilter") || has(className, "WebFilter"))
+                && has(s, "TcpClient.create()")
+                && has(s, "application/octet-stream")
+                && has(s, "X-Accel-Buffering")
+                && has(s, "HashMap")
+                && has(s, "ac")
+                && has(s, "dt")
+                && has(s, "getLocalAddress");
+    }
+
+    private static boolean suo5ClassicProxy(String s, String className) {
+        boolean entry = hasAny(className, "Suo5", "suo5") || hasAny(s, "headerName", "headerValue");
+        boolean protocol = has(s, "application/plain") && has(s, "application/octet-stream")
+                && has(s, "X-Accel-Buffering") && has(s, "unmarshal")
+                && has(s, "marshal") && has(s, "newData") && has(s, "newStatus");
+        boolean tunnel = hasAny(s, "new Socket()", "SocketChannel.open()", "TcpClient.create()")
+                || (has(s, "HttpURLConnection") && has(s, "redirect"));
+        boolean frameKeys = has(s, "\"ac\"") && (has(s, "\"dt\"") || has(s, "\"h\"") || has(s, "\"p\""));
+        return entry && protocol && tunnel && frameKeys;
+    }
+
     private static boolean commandShell(String s, DetectionResult result) {
         return (has(s, "ProcessBuilder") || has(s, "Runtime.getRuntime().exec") || tag(result, "command"))
-                && (has(s, "getParameter") || has(s, "getHeader"));
+                && (has(s, "getParameter") || has(s, "getHeader") || has(s, "HttpHeaders") || has(s, "request.uri()"));
     }
 
     private static String entryOf(Class<?> clazz, String source) {
@@ -169,7 +209,18 @@ public class WebShellProfile {
         if (assignable(clazz, "org.apache.catalina.Valve")) return "Valve";
         if (assignable(clazz, "org.springframework.web.servlet.HandlerInterceptor")) return "Spring HandlerInterceptor";
         if (assignable(clazz, "org.springframework.web.servlet.mvc.Controller")) return "Spring Controller";
+        if (assignable(clazz, "org.springframework.web.server.WebFilter")) return "Spring WebFlux WebFilter";
+        if (assignable(clazz, "org.springframework.web.server.WebHandler")) return "Spring WebFlux WebHandler";
+        if (assignable(clazz, "org.springframework.web.reactive.function.server.HandlerFunction")) return "Spring WebFlux HandlerFunction";
+        if (assignable(clazz, "io.netty.channel.ChannelHandler")) return "Netty ChannelHandler";
+        if (assignable(clazz, "reactor.netty.ChannelPipelineConfigurer")) return "Reactor Netty ChannelPipelineConfigurer";
         if (assignable(clazz, "javax.websocket.Endpoint") || assignable(clazz, "jakarta.websocket.Endpoint") || has(source, "extends Endpoint")) return "WebSocket Endpoint";
+        if (assignable(clazz, "org.eclipse.jetty.server.Handler")) return "Jetty Handler";
+        if (assignable(clazz, "org.eclipse.jetty.server.HttpConfiguration$Customizer")) return "Jetty HttpConfiguration Customizer";
+        if (assignable(clazz, "io.undertow.server.HttpHandler")) return "Undertow HttpHandler";
+        if (assignable(clazz, "com.opensymphony.xwork2.Action")) return "Struts2 Action";
+        if (assignable(clazz, "org.apache.dubbo.rpc.Filter") || assignable(clazz, "com.alibaba.dubbo.rpc.Filter")) return "Dubbo Filter";
+        if (has(source, "ServerWebExchange") && has(source, "ResponseEntity")) return "Spring WebFlux HandlerMethod";
         return "";
     }
 
@@ -179,6 +230,7 @@ public class WebShellProfile {
         if (has(s, "defineClass")) add(values, "defineClass");
         if (has(s, "newInstance")) add(values, "newInstance");
         if (has(s, "GZIPInputStream") || has(s, "gzipDecompress")) add(values, "gzip stage");
+        if (has(s, "suo5V2GZipBase64")) add(values, "embedded gzip/base64 class");
         return join(values);
     }
 
@@ -197,6 +249,8 @@ public class WebShellProfile {
         if (has(s, "setAttribute(\"u\"")) add(values, "session key marker");
         if (has(s, "HTTP/1.1 200 Connection Established")) add(values, "HTTP CONNECT over WebSocket");
         if (has(s, "cmd.exe") || has(s, "/bin/sh")) add(values, "OS command execution");
+        if (has(s, "X-Accel-Buffering") && has(s, "application/octet-stream")) add(values, "streaming binary proxy");
+        if (has(s, "application/plain") && has(s, "application/octet-stream")) add(values, "suo5 streaming modes");
         return join(values);
     }
 
@@ -206,6 +260,8 @@ public class WebShellProfile {
         if (has(s, "equals(new Object[]{request, response})") || has(s, "equals(new Object[]{httpServletRequest, httpServletResponse})")) add(values, "equals(Object[] request/response)");
         if (has(s, "equals(byteArrayOutputStream)")) add(values, "equals(ByteArrayOutputStream)");
         if (has(s, "AsynchronousSocketChannel")) add(values, "socket channel forwarding");
+        if (has(s, "new Socket()") || has(s, "SocketChannel.open()")) add(values, "socket forwarding");
+        if (has(s, "TcpClient.create()")) add(values, "Reactor Netty TcpClient forwarding");
         return join(values);
     }
 
@@ -238,6 +294,14 @@ public class WebShellProfile {
 
     private static boolean has(String source, String needle) {
         return source != null && needle != null && source.indexOf(needle) >= 0;
+    }
+
+    private static boolean hasAny(String source, String... needles) {
+        if (source == null || needles == null) return false;
+        for (int i = 0; i < needles.length; i++) {
+            if (has(source, needles[i])) return true;
+        }
+        return false;
     }
 
     private static void add(List<String> values, String value) {

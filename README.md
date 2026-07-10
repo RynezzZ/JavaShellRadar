@@ -7,8 +7,8 @@ The current implementation is based on the original copagent workflow, with dete
 ## Features
 
 - Attach to a running JVM and scan loaded classes.
-- Detect suspicious Filter, Servlet, Listener, Valve, Interceptor, Controller, WebSocket, and JSP-related entry points.
-- Correlate suspicious classes with runtime registrations such as Tomcat Filter/Servlet/Listener/Valve/WebSocket entries and Spring MVC mappings.
+- Detect suspicious Filter, Servlet, Listener, Valve, Interceptor, Controller, WebSocket, WebFlux, Netty ChannelHandler, Struts2, Dubbo, and JSP-related entry points.
+- Correlate suspicious classes with runtime registrations such as Tomcat Filter/Servlet/Listener/Valve/WebSocket entries, Jetty servlet/customizer registrations, Undertow servlet registrations, Spring MVC mappings, Spring WebFlux handler chains, and Reactor Netty pipeline hooks.
 - Score classes before bytecode inspection, so higher-risk classes are analyzed more deeply without relying on subjective framework package skips.
 - Inspect bytecode and constants for payload-loading evidence such as Base64 class bytes, gzip payloads, CAFEBABE markers, BCEL markers, reflection, process execution, class loading, and servlet request access.
 - Support incremental status marking with a local cache.
@@ -72,7 +72,7 @@ JavaShellRadar focuses on runtime entry points. A normal business class is usual
 
 The detector intentionally avoids broad framework package whitelists. If a class is suspicious by interface, superclass, annotation, loader, location, payload constants, or bytecode behavior, it remains eligible for reporting even when its package name imitates a common library.
 
-Runtime registration evidence is used as an additional signal. For example, a reported class may show the matched Filter URL pattern, Servlet mapping, Listener registration, Tomcat Valve pipeline position, Spring MVC handler mapping, or JSR356 WebSocket endpoint path when that information can be recovered safely from the target JVM.
+Runtime registration evidence is used as an additional signal. For example, a reported class may show the matched Filter URL pattern, Servlet mapping, Listener registration, Tomcat Valve pipeline position, Jetty customizer, Jetty or Undertow deployment entry, Spring MVC/WebFlux handler mapping, Reactor Netty pipeline/configurer hook, or JSR356 WebSocket endpoint path when that information can be recovered safely from the target JVM.
 
 ## Limitations
 

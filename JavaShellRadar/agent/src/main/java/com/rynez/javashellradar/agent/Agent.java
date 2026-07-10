@@ -15,6 +15,7 @@ import com.rynez.javashellradar.detector.DetectorChain;
 import com.rynez.javashellradar.detector.Evidence;
 import com.rynez.javashellradar.detector.rules.AccessorDetector;
 import com.rynez.javashellradar.detector.rules.AnnotationDetector;
+import com.rynez.javashellradar.detector.rules.BehaviorCombinationDetector;
 import com.rynez.javashellradar.detector.rules.ClassLoaderDetector;
 import com.rynez.javashellradar.detector.rules.ClassNameDetector;
 import com.rynez.javashellradar.detector.rules.CodeSourceVerifierDetector;
@@ -427,6 +428,7 @@ public class Agent {
                 .addDetector(new PayloadConstantDetector())
                 .addDetector(new InvokeRuleDetector())
                 .addDetector(new FieldAccessDetector())
+                .addDetector(new BehaviorCombinationDetector())
                 .addDetector(new MethodHandleDetector())
                 .addDetector(new AccessorDetector())
                 .addDetector(new ProxyDetector());

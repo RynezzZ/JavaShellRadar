@@ -12,11 +12,18 @@ public class SuperClassDetector implements Detector {
             "jakarta.servlet.http.HttpServlet",
             "javax.websocket.Endpoint",
             "jakarta.websocket.Endpoint",
+            "io.netty.channel.ChannelHandlerAdapter",
+            "io.netty.channel.ChannelInboundHandlerAdapter",
+            "io.netty.channel.ChannelOutboundHandlerAdapter",
+            "io.netty.channel.ChannelDuplexHandler",
+            "io.netty.channel.SimpleChannelInboundHandler",
+            "com.opensymphony.xwork2.ActionSupport",
             "com.sun.org.apache.xalan.internal.xsltc.runtime.AbstractTranslet"
     };
 
     private static final String[] RISK_HIERARCHY_CLASSES = new String[]{
-            "org.springframework.web.servlet.handler.AbstractHandlerMapping"
+            "org.springframework.web.servlet.handler.AbstractHandlerMapping",
+            "org.springframework.web.reactive.result.method.AbstractHandlerMethodMapping"
     };
 
     public String getName() {

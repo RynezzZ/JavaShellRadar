@@ -14,6 +14,7 @@ import java.util.jar.JarFile;
 public class CodeSourceVerifierDetector implements Detector {
     private static final int TRUSTED_DISCOUNT = -35;
     private static final int TRUSTED_WEAK_DISCOUNT = -10;
+    private static final int TRUSTED_FRAMEWORK_INFRASTRUCTURE_DISCOUNT = -50;
     private static final int MISSING_CLASS_SCORE = 20;
 
     public String getName() {
@@ -38,9 +39,17 @@ public class CodeSourceVerifierDetector implements Detector {
             result.addEvidence(new Evidence(getName(), "local-class-verified",
                     "CodeSource contains matching class entry: " + verification.detail,
                     discount, "codesource.trusted"));
+            if (isTrustedFrameworkInfrastructure(className, result, verification.detail)) {
+                result.addEvidence(new Evidence(getName(), "verified-framework-infrastructure",
+                        "Verified framework infrastructure class is de-prioritized: " + className,
+                        TRUSTED_FRAMEWORK_INFRASTRUCTURE_DISCOUNT, "codesource.framework"));
+            }
             return;
         }
         if (verification.status == VerificationStatus.MISSING) {
+            if (isTrustedGeneratedFrameworkClass(className) && !hasStrongRuntimeEvidence(result)) {
+                return;
+            }
             if (isRuntimeGeneratedClassName(className) && !hasRiskyRuntimeShape(result)) {
                 return;
             }
@@ -154,6 +163,48 @@ public class CodeSourceVerifierDetector implements Detector {
                 || tags.contains("agent")
                 || tags.contains("tomcat.api")
                 || tags.contains("source");
+    }
+
+    private static boolean isTrustedFrameworkInfrastructure(String className, DetectionResult result, String detail) {
+        if (className == null || result == null) {
+            return false;
+        }
+        if (!isTrustedInfrastructureClass(className, detail)) {
+            return false;
+        }
+        Set<String> tags = result.getTags();
+        return !tags.contains("payload")
+                && !tags.contains("defineClass")
+                && !tags.contains("command")
+                && !tags.contains("agent")
+                && !tags.contains("transformer")
+                && !tags.contains("runtime.component.no-location")
+                && !tags.contains("bcel")
+                && !tags.contains("deserialize");
+    }
+
+    private static boolean isTrustedInfrastructureClass(String className, String detail) {
+        if (className.startsWith("io.netty.") || className.startsWith("reactor.netty.")) {
+            return true;
+        }
+        if (!className.startsWith("org.springframework.web.") && !className.startsWith("org.springframework.http.")) {
+            return false;
+        }
+        String normalized = detail == null ? "" : detail.replace('\\', '/').toLowerCase();
+        return normalized.indexOf("/org/springframework/") >= 0
+                || normalized.indexOf("/spring-web/") >= 0
+                || normalized.indexOf("/spring-webflux/") >= 0
+                || normalized.indexOf("spring-web-") >= 0
+                || normalized.indexOf("spring-webflux-") >= 0;
+    }
+
+    private static boolean isTrustedGeneratedFrameworkClass(String className) {
+        if (className == null || !isRuntimeGeneratedClassName(className)) {
+            return false;
+        }
+        return className.startsWith("org.springframework.")
+                || className.startsWith("reactor.netty.")
+                || className.startsWith("io.netty.");
     }
 
     private static boolean hasRiskyRuntimeShape(DetectionResult result) {
