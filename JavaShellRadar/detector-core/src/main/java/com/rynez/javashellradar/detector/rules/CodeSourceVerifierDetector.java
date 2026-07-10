@@ -15,6 +15,7 @@ public class CodeSourceVerifierDetector implements Detector {
     private static final int TRUSTED_DISCOUNT = -35;
     private static final int TRUSTED_WEAK_DISCOUNT = -10;
     private static final int TRUSTED_FRAMEWORK_INFRASTRUCTURE_DISCOUNT = -50;
+    private static final int PLAIN_GENERATED_JSP_DISCOUNT = -40;
     private static final int MISSING_CLASS_SCORE = 20;
 
     public String getName() {
@@ -28,6 +29,12 @@ public class CodeSourceVerifierDetector implements Detector {
         String location = context.getLocation();
         String className = context.getClassName();
         if (location == null || location.length() == 0 || className == null || className.length() == 0) {
+            return;
+        }
+        if (isPlainGeneratedJsp(context, result)) {
+            result.addEvidence(new Evidence(getName(), "plain-generated-jsp",
+                    "Generated JSP structure without independent suspicious behavior is not treated as risk evidence",
+                    PLAIN_GENERATED_JSP_DISCOUNT, "codesource.generated-jsp"));
             return;
         }
         Verification verification = verify(location, className);
@@ -46,6 +53,9 @@ public class CodeSourceVerifierDetector implements Detector {
             }
             return;
         }
+        if (verification.status == VerificationStatus.MATCHED_DIRECTORY && isGeneratedJspClass(className)) {
+            return;
+        }
         if (verification.status == VerificationStatus.MISSING) {
             if (isTrustedGeneratedFrameworkClass(className) && !hasStrongRuntimeEvidence(result)) {
                 return;
@@ -57,6 +67,43 @@ public class CodeSourceVerifierDetector implements Detector {
                     "CodeSource is local but does not contain matching class entry: " + verification.detail,
                     MISSING_CLASS_SCORE, "codesource.missing"));
         }
+    }
+
+    private static boolean isPlainGeneratedJsp(DetectionContext context, DetectionResult result) {
+        if (context == null || result == null || !isGeneratedJspClass(context.getClassName())) {
+            return false;
+        }
+        String location = context.getLocation();
+        if (location == null || !location.toLowerCase().startsWith("file:")) {
+            return false;
+        }
+        String classLoaderName = context.getClassLoaderName();
+        if (!isGeneratedJspClassLoader(classLoaderName)) {
+            return false;
+        }
+        for (int i = 0; i < result.getEvidenceList().size(); i++) {
+            Evidence evidence = result.getEvidenceList().get(i);
+            if (evidence.getScore() > 0 && !isJspStructuralEvidence(evidence)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isGeneratedJspClassLoader(String classLoaderName) {
+        return classLoaderName != null && (classLoaderName.indexOf("JasperLoader") >= 0
+                || "weblogic.servlet.jsp.JspClassLoader".equals(classLoaderName));
+    }
+
+    private static boolean isJspStructuralEvidence(Evidence evidence) {
+        if (evidence == null) {
+            return false;
+        }
+        String detector = evidence.getDetectorName();
+        return "class-name".equals(detector)
+                || "class-loader".equals(detector)
+                || "interface".equals(detector)
+                || "super-class".equals(detector);
     }
 
     private static Verification verify(String location, String className) {
@@ -161,6 +208,8 @@ public class CodeSourceVerifierDetector implements Detector {
                 || tags.contains("defineClass")
                 || tags.contains("command")
                 || tags.contains("agent")
+                || tags.contains("agent.hook")
+                || tags.contains("agent.injector")
                 || tags.contains("tomcat.api")
                 || tags.contains("source");
     }
@@ -177,6 +226,8 @@ public class CodeSourceVerifierDetector implements Detector {
                 && !tags.contains("defineClass")
                 && !tags.contains("command")
                 && !tags.contains("agent")
+                && !tags.contains("agent.hook")
+                && !tags.contains("agent.injector")
                 && !tags.contains("transformer")
                 && !tags.contains("runtime.component.no-location")
                 && !tags.contains("bcel")
@@ -252,9 +303,10 @@ public class CodeSourceVerifierDetector implements Detector {
     private static boolean isGeneratedJspClass(String className) {
         String lower = className.toLowerCase();
         return lower.startsWith("org.apache.jsp.")
-                || lower.indexOf("._jsp") >= 0
-                || lower.indexOf("_jsp") >= 0
-                || lower.indexOf(".jsp.") >= 0;
+                || lower.startsWith("jsp_servlet.")
+                || lower.startsWith("com.tongweb.jsp.")
+                || lower.endsWith("_jsp")
+                || lower.indexOf("_jsp$") >= 0;
     }
 
     private static final class SourceLocation {

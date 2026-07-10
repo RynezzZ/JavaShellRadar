@@ -37,7 +37,17 @@ public class WebShellProfile {
         String type = "unknown";
         String confidence = "low";
 
-        if (godzilla(source)) {
+        if (tag(result, "agent.injector")) {
+            type = "agent-based memory shell injector";
+            confidence = "high";
+            add(reasons, "Instrumentation transformer retransforms protected request-path methods");
+            add(reasons, "embedded payload is reflectively defined into the target runtime");
+        } else if (tag(result, "agent.hook")) {
+            type = "agent-hook memory shell";
+            confidence = "high";
+            add(reasons, "protected request-path method was short-circuited by an injected helper");
+            add(reasons, "Object.equals(Object[]) gate with Throwable swallowing matches agent shell injection flow");
+        } else if (godzilla(source)) {
             type = "Godzilla-like";
             confidence = "high";
             add(reasons, "AES + md5 response wrapper");
@@ -207,6 +217,9 @@ public class WebShellProfile {
         if (assignable(clazz, "javax.servlet.ServletRequestListener") || assignable(clazz, "jakarta.servlet.ServletRequestListener")
                 || assignable(clazz, "javax.servlet.ServletContextListener") || assignable(clazz, "jakarta.servlet.ServletContextListener")) return "Listener";
         if (assignable(clazz, "org.apache.catalina.Valve")) return "Valve";
+        if (assignable(clazz, "com.tongweb.web.thor.Valve")
+                || assignable(clazz, "com.tongweb.catalina.Valve")
+                || assignable(clazz, "com.tongweb.server.Valve")) return "TongWeb Valve";
         if (assignable(clazz, "org.springframework.web.servlet.HandlerInterceptor")) return "Spring HandlerInterceptor";
         if (assignable(clazz, "org.springframework.web.servlet.mvc.Controller")) return "Spring Controller";
         if (assignable(clazz, "org.springframework.web.server.WebFilter")) return "Spring WebFlux WebFilter";

@@ -13,7 +13,10 @@ import com.rynez.javashellradar.detector.DetectionContext;
 import com.rynez.javashellradar.detector.DetectionResult;
 import com.rynez.javashellradar.detector.DetectorChain;
 import com.rynez.javashellradar.detector.Evidence;
+import com.rynez.javashellradar.detector.agent.AgentHookTargets;
 import com.rynez.javashellradar.detector.rules.AccessorDetector;
+import com.rynez.javashellradar.detector.rules.AgentHookDetector;
+import com.rynez.javashellradar.detector.rules.AgentTransformerDetector;
 import com.rynez.javashellradar.detector.rules.AnnotationDetector;
 import com.rynez.javashellradar.detector.rules.BehaviorCombinationDetector;
 import com.rynez.javashellradar.detector.rules.ClassLoaderDetector;
@@ -84,6 +87,7 @@ public class Agent {
         Map<Class<?>, byte[]> capturedBytecode = new LinkedHashMap<Class<?>, byte[]>();
         DetectorChain outlookChain = buildOutlookDetectorChain();
         DetectorChain bytecodeChain = buildBytecodeDetectorChain();
+        DetectorChain agentHookChain = buildAgentHookDetectorChain();
         DetectorChain finalChain = buildFinalDetectorChain();
 
         Class<?>[] loadedClasses = ins.getAllLoadedClasses();
@@ -109,8 +113,21 @@ public class Agent {
         LogUtils.logit("Registered transformers      : " + registeredTransformers.size());
         LogUtils.logit("Registered transformers file : " + transformerFile.getAbsolutePath());
         LogUtils.progress("Registered transformers: " + registeredTransformers.size());
+        boolean inspectProtectedAgentHooks = hasRetransformableTransformer(registeredTransformers);
+        if(inspectProtectedAgentHooks){
+            LogUtils.progress("Protected agent hook inspection enabled: retransformable transformer present");
+        }
 
-        Map<Class<?>, List<RuntimeComponentScanner.ComponentDescriptor>> runtimeComponentsByClass = RuntimeComponentScanner.scan(loadedClasses);
+        LogUtils.progress("Runtime component scan started");
+        Map<Class<?>, List<RuntimeComponentScanner.ComponentDescriptor>> runtimeComponentsByClass;
+        try {
+            runtimeComponentsByClass = RuntimeComponentScanner.scan(loadedClasses);
+        } catch (Throwable runtimeScanError) {
+            runtimeComponentsByClass = new LinkedHashMap<Class<?>, List<RuntimeComponentScanner.ComponentDescriptor>>();
+            LogUtils.logit("Runtime component scan failed; continue with class and bytecode detection: "
+                    + runtimeScanError.getClass().getName() + ": " + runtimeScanError.getMessage());
+            LogUtils.progress("Runtime component scan failed; continuing with class and bytecode detection");
+        }
         File runtimeComponentFile = new File(new File(agent_work_directory, "logs"), "runtimeComponents.txt");
         writeRuntimeComponents(runtimeComponentFile, runtimeComponentsByClass);
         File runtimeDiscoveryFile = new File(new File(agent_work_directory, "logs"), "runtimeDiscovery.txt");
@@ -123,6 +140,7 @@ public class Agent {
         if(name.equals("[unknown]")){
             Map<Class<?>, DetectionContext> contexts = new LinkedHashMap<Class<?>, DetectionContext>();
             List<Class<?>> bytecodeTargets = new ArrayList<Class<?>>();
+            Set<Class<?>> protectedAgentHookTargets = new HashSet<Class<?>>();
             int scanned = 0;
             for(Class<?> clazz: loadedClasses){
                 scanned += 1;
@@ -135,7 +153,12 @@ public class Agent {
                 addRuntimeComponentEvidence(detectionResult, runtimeComponentsByClass.get(clazz));
                 contexts.put(clazz, context);
                 detectionResults.put(clazz, detectionResult);
-                if(canCaptureBytecode(ins, clazz) && (shouldBytecodeScan(detectionResult, options.bytecodeThreshold) || options.isPayloadSweepAll())){
+                boolean protectedAgentHook = inspectProtectedAgentHooks && AgentHookTargets.isProtectedTarget(clazz);
+                if(protectedAgentHook){
+                    protectedAgentHookTargets.add(clazz);
+                }
+                if(canCaptureBytecode(ins, clazz) && (shouldBytecodeScan(detectionResult, options.bytecodeThreshold)
+                        || options.isPayloadSweepAll() || protectedAgentHook)){
                     bytecodeTargets.add(clazz);
                 }
                 if(shouldPrintProgress(scanned, loadedClasses.length)){
@@ -145,6 +168,9 @@ public class Agent {
 
             LogUtils.logit("Prepared priority bytecode scan classes: " + bytecodeTargets.size());
             LogUtils.progress("Outlook scan completed, bytecode candidates: " + bytecodeTargets.size());
+            if(inspectProtectedAgentHooks){
+                LogUtils.progress("Protected agent hook targets: " + protectedAgentHookTargets.size());
+            }
             DetectorChain payloadChain = buildPayloadDetectorChain();
             Map<Class<?>, byte[]> bytecodeByClass = captureBytecodeBatch(ins, bytecodeTargets, options.classBudgetMs, options.bytecodeBatchSize);
             capturedBytecode.putAll(bytecodeByClass);
@@ -159,6 +185,9 @@ public class Agent {
                 if(bytecode != null && bytecode.length > 0){
                     context.setBytecode(bytecode);
                     detectionResult.setSha256(sha256(bytecode));
+                    if(AgentHookTargets.isProtectedTarget(clazz)){
+                        agentHookChain.detect(context, detectionResult);
+                    }
                     if(shouldBytecodeScan(detectionResult, options.bytecodeThreshold)){
                         bytecodeChain.detect(context, detectionResult);
                     }else if(options.isPayloadSweepAll()){
@@ -178,13 +207,13 @@ public class Agent {
             if(loadedClassesNames.contains(name)){
                 Class<?> clazz = findLoadedClass(loadedClasses, name);
                 if(clazz != null){
-                    DetectionResult detectionResult = scanClass(ins, clazz, outlookChain, bytecodeChain, finalChain, transformersByClass, runtimeComponentsByClass, capturedBytecode, false, options.classBudgetMs);
+                    DetectionResult detectionResult = scanClass(ins, clazz, outlookChain, bytecodeChain, agentHookChain, finalChain, transformersByClass, runtimeComponentsByClass, capturedBytecode, inspectProtectedAgentHooks, false, options.classBudgetMs);
                     addResult(clazz, detectionResult, resultClasses, detectionResults);
                 }
             }else if(name.contains("*")){
                 Set<Class<?>> findClasses = SearchUtils.searchClass(ins, name, true, null);
                 for(Class<?> clazz: findClasses){
-                    DetectionResult detectionResult = scanClass(ins, clazz, outlookChain, bytecodeChain, finalChain, transformersByClass, runtimeComponentsByClass, capturedBytecode, false, options.classBudgetMs);
+                    DetectionResult detectionResult = scanClass(ins, clazz, outlookChain, bytecodeChain, agentHookChain, finalChain, transformersByClass, runtimeComponentsByClass, capturedBytecode, inspectProtectedAgentHooks, false, options.classBudgetMs);
                     addResult(clazz, detectionResult, resultClasses, detectionResults);
                 }
             }else{
@@ -197,7 +226,7 @@ public class Agent {
         LogUtils.progress("JavaShellRadar scan completed, reported classes: " + resultClasses.size());
     }
 
-    private static DetectionResult scanClass(Instrumentation ins, Class<?> clazz, DetectorChain outlookChain, DetectorChain bytecodeChain, DetectorChain finalChain, Map<Class<?>, List<TransformerDescriptor>> transformersByClass, Map<Class<?>, List<RuntimeComponentScanner.ComponentDescriptor>> runtimeComponentsByClass, Map<Class<?>, byte[]> capturedBytecode, boolean defaultScan, long classBudgetMs){
+    private static DetectionResult scanClass(Instrumentation ins, Class<?> clazz, DetectorChain outlookChain, DetectorChain bytecodeChain, DetectorChain agentHookChain, DetectorChain finalChain, Map<Class<?>, List<TransformerDescriptor>> transformersByClass, Map<Class<?>, List<RuntimeComponentScanner.ComponentDescriptor>> runtimeComponentsByClass, Map<Class<?>, byte[]> capturedBytecode, boolean inspectProtectedAgentHooks, boolean defaultScan, long classBudgetMs){
         long started = System.currentTimeMillis();
         DetectionContext context = DetectionContext.fromClass(clazz);
         DetectionResult result = outlookChain.detect(context);
@@ -211,6 +240,9 @@ public class Agent {
                     capturedBytecode.put(clazz, bytecode);
                 }
                 result.setSha256(sha256(bytecode));
+                if(AgentHookTargets.isProtectedTarget(clazz)){
+                    agentHookChain.detect(context, result);
+                }
                 bytecodeChain.detect(context, result);
             }
         }
@@ -556,6 +588,9 @@ public class Agent {
                 || assignable(clazz, "javax.servlet.ServletContextListener")
                 || assignable(clazz, "jakarta.servlet.ServletContextListener")
                 || assignable(clazz, "org.apache.catalina.Valve")
+                || assignable(clazz, "com.tongweb.web.thor.Valve")
+                || assignable(clazz, "com.tongweb.catalina.Valve")
+                || assignable(clazz, "com.tongweb.server.Valve")
                 || assignable(clazz, "org.springframework.web.servlet.HandlerInterceptor")
                 || assignable(clazz, "org.springframework.web.servlet.mvc.Controller")
                 || assignable(clazz, "org.springframework.web.server.WebFilter")
@@ -648,9 +683,14 @@ public class Agent {
                 .addDetector(new InvokeRuleDetector())
                 .addDetector(new FieldAccessDetector())
                 .addDetector(new BehaviorCombinationDetector())
+                .addDetector(new AgentTransformerDetector())
                 .addDetector(new MethodHandleDetector())
                 .addDetector(new AccessorDetector())
                 .addDetector(new ProxyDetector());
+    }
+
+    private static DetectorChain buildAgentHookDetectorChain(){
+        return new DetectorChain().addDetector(new AgentHookDetector());
     }
 
     private static DetectorChain buildPayloadDetectorChain(){
@@ -1444,6 +1484,19 @@ public class Agent {
     private static boolean containsTransformer(List<TransformerDescriptor> descriptors, Object transformer){
         for(int i = 0; i < descriptors.size(); i++){
             if(descriptors.get(i).transformer == transformer){
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasRetransformableTransformer(List<TransformerDescriptor> descriptors){
+        if(descriptors == null){
+            return false;
+        }
+        for(int i = 0; i < descriptors.size(); i++){
+            TransformerDescriptor descriptor = descriptors.get(i);
+            if(descriptor != null && descriptor.retransformable){
                 return true;
             }
         }

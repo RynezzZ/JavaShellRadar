@@ -35,7 +35,11 @@ public class ClassNameDetector implements Detector {
 
     private boolean looksLikeJspClass(String className) {
         String lower = className.toLowerCase();
-        return lower.indexOf("_jsp") >= 0 || lower.indexOf(".jsp.") >= 0 || lower.endsWith("jsp");
+        return lower.startsWith("org.apache.jsp.")
+                || lower.startsWith("jsp_servlet.")
+                || lower.startsWith("com.tongweb.jsp.")
+                || lower.endsWith("_jsp")
+                || lower.indexOf("_jsp$") >= 0;
     }
 
     private boolean looksLikeJdkProxy(String className) {

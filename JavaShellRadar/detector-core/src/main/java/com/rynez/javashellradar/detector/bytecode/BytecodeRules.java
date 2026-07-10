@@ -23,6 +23,13 @@ public final class BytecodeRules {
             new MethodRule("method.filter", "tomcat.api", "org\\.apache\\.catalina\\.core\\.StandardContext|org\\.apache\\.catalina\\.Context", "addFilter|addFilterDef|addFilterMap|addFilterMapBefore|filterStart", RiskScore.HIGH),
             new MethodRule("method.addListener", "tomcat.api", "org\\.apache\\.catalina\\.core\\.StandardContext|org\\.apache\\.catalina\\.Context", "addApplicationEventListener|addWrapperListener|addApplicationListener|addNotificationListener", RiskScore.HIGH),
             new MethodRule("method.addValve", "tomcat.api", "org\\.apache\\.catalina\\.Pipeline|org\\.apache\\.catalina\\.core\\.StandardPipeline", "addValve", RiskScore.HIGH),
+            new MethodRule("method.tongweb.servlet", "tongweb.api", "com\\.tongweb\\..*(StandardContext|Context)", "addServletMapping|addServletMappingDecoded|addChild", RiskScore.HIGH),
+            new MethodRule("method.tongweb.filter", "tongweb.api", "com\\.tongweb\\..*(StandardContext|Context)", "addFilter|addFilterDef|addFilterMap|addFilterMapBefore|filterStart|findFilterDef|findFilterMaps", RiskScore.HIGH),
+            new MethodRule("method.tongweb.listener", "tongweb.api", "com\\.tongweb\\..*(StandardContext|Context)", "addApplicationEventListener|addWrapperListener|addApplicationListener|addNotificationListener|setApplicationEventListeners", RiskScore.HIGH),
+            new MethodRule("method.tongweb.valve", "tongweb.api", "com\\.tongweb\\..*(Pipeline|StandardPipeline)", "addValve", RiskScore.HIGH),
+            new MethodRule("method.weblogic.filter", "weblogic.api", "weblogic\\.servlet\\.internal\\.(WebAppServletContext|FilterManager)", "getFilterManager|registerFilter|getServletMapping", SIGNAL),
+            new MethodRule("method.weblogic.servlet", "weblogic.api", "weblogic\\.servlet\\.internal\\.(ServletStubImpl|URLMatchHelper)|weblogic\\.servlet\\.utils\\.URLMapping", "<init>|put|get", SIGNAL),
+            new MethodRule("method.weblogic.listener", "weblogic.api", "weblogic\\.servlet\\.internal\\..*(EventsManager|WebAppServletContext)", "registerEventListener|getEventsManager", SIGNAL),
             new MethodRule("method.netty.pipeline", "netty.api", "io\\.netty\\.channel\\.ChannelPipeline|io\\.netty\\.channel\\.Channel", "addBefore|addAfter|addFirst|addLast|pipeline", SIGNAL),
             new MethodRule("source.netty.http", "source", "io\\.netty\\.handler\\.codec\\.http\\..*|io\\.netty\\.buffer\\.ByteBuf|io\\.netty\\.channel\\.ChannelHandlerContext", "uri|headers|get|content|toString|writeAndFlush|fireChannelRead|channel", CONTEXT),
             new MethodRule("source.webflux.http", "source", "org\\.springframework\\.web\\.server\\.ServerWebExchange|org\\.springframework\\.http\\.server\\.reactive\\.ServerHttpRequest|org\\.springframework\\.http\\.server\\.reactive\\.ServerHttpResponse|org\\.springframework\\.http\\.HttpHeaders", "getRequest|getResponse|getHeaders|getBody|getFirst|getContentType|getLocalAddress|writeWith|bufferFactory", CONTEXT),
@@ -36,7 +43,7 @@ public final class BytecodeRules {
             new MethodRule("method.InstrumentationImpl", "agent", "sun\\.instrument\\.InstrumentationImpl", "<init>|redefineClasses.*|.*Transformer|retransformClasses.*|setNative.*|getAllLoadedClasses.*|getInitiatedClasses.*|appendTo.+|addTransformer|findTransformerManager|loadClassAnd.*", RiskScore.HIGH),
             new MethodRule("method.selfattach", "agent", "com\\.sun\\.tools\\.attach\\.VirtualMachine", "attach|loadAgent", RiskScore.HIGH),
             new MethodRule("method.deserialize", "deserialize", "com\\.sun\\.org\\.apache\\.xalan\\.internal\\.xsltc\\.trax\\.TemplatesImpl|com\\.sun\\.rowset\\.JdbcRowSetImpl", "<init>|newTransformer|readObject|defineTransletClasses|writeObject|setDataSourceName|setAutoCommit", SIGNAL),
-            new MethodRule("reflection-weblogic", "weblogic.api", "weblogic\\.work\\.ExecuteThread|.*", "getCurrentWork|getServletClassLoader|getFilterManager|registerFilter", SIGNAL),
+            new MethodRule("reflection-weblogic", "weblogic.api", "weblogic\\.work\\.ExecuteThread", "getCurrentWork|getServletClassLoader", SIGNAL),
             new MethodRule("tomcat.jni", "tomcat.jni", "org\\.apache\\.tomcat\\.jni\\.Proc", "alloc|fork|create|kill", SIGNAL),
             new MethodRule("jsp.jspWrapper", "jsp.api", "org\\.apache\\.jasper\\.compiler\\.JspRuntimeContext", "addWrapper|removeWrapper", SIGNAL),
             new MethodRule("jsp.tunnel", "tunnel", "java\\.nio\\.channels\\.(SocketChannel|AsynchronousSocketChannel)", "open|connect|socket|read|write", SIGNAL)
@@ -44,6 +51,7 @@ public final class BytecodeRules {
 
     public static final FieldRule[] FIELD_RULES = new FieldRule[]{
             new FieldRule("field.evil.tomcat", "tomcat.field", "org\\.apache\\.catalina\\.core\\.StandardContext|org\\.apache\\.catalina\\.core\\.ApplicationContext|org\\.apache\\.catalina\\..*StandardContext|org\\.apache\\.catalina\\.util\\.LifecycleBase|org\\.apache\\.catalina\\.core\\.ContainerBase|org\\.apache\\.catalina\\.mapper\\.MappingData|org\\.apache\\.tomcat\\.util\\.http\\.mapper\\.MappingData|org\\.apache\\.catalina\\..*Wrapper|org\\.apache\\.catalina\\.connector\\..*|org\\.apache\\.coyote\\..*|org\\.apache\\.catalina\\.core\\.ApplicationDispatcher|org\\.apache\\.catalina\\.core\\.ApplicationFilterChain", "context|filterConfigs|state|listeners|wrapper|instance|protocolHandler|httpUpgradeProtocols|WRAP_SAME_OBJECT|lastServicedRequest|lastServicedResponse", SIGNAL),
+            new FieldRule("field.tongweb", "tongweb.field", "com\\.tongweb\\..*", "filterConfigs|filterMaps|ApplicationFilterChain|StandardContextValve", SIGNAL),
             new FieldRule("field.evil.thread", "thread.field", ".*java\\.lang\\.Thread.*", ".*ClassLoader", SIGNAL),
             new FieldRule("field.evil.servlet", "servlet.field", "(javax|jakarta)\\.servlet\\.ServletContext|(javax|jakarta)\\.servlet\\.http\\.HttpServletRequest|(javax|jakarta)\\.servlet\\.Servlet|org\\.apache\\.jasper\\.servlet\\.JspServlet", "context|request|rctxt|config", SIGNAL),
             new FieldRule("field.evil.jsp", "jsp.field", "org\\.apache\\.jasper\\.compiler\\.JspRuntimeContext|org\\.apache\\.jasper\\.servlet\\.JspServletWrapper", "jsps|ctxt", SIGNAL),
@@ -51,7 +59,7 @@ public final class BytecodeRules {
             new FieldRule("field.attach.self", "attach", ".*VirtualMachine", "ALLOW_ATTACH_SELF", SIGNAL),
             new FieldRule("field.deserialize", "deserialize", "com\\.sun\\.org\\.apache\\.xalan\\.internal\\.xsltc\\.trax\\.TemplatesImpl", "_name|_bytecodes|_class|_outputProperties|_tfactory|_sdom|_uriResolver|_auxClasses", SIGNAL),
             new FieldRule("field.spring.mappings", "spring", ".*", "mappingRegistry|handlerMethod|adaptedInterceptors", SIGNAL),
-            new FieldRule("field.weblogic", "weblogic", "weblogic\\.work\\.ExecuteThread|weblogic\\.servlet\\.internal\\.WebAppServletContext|.*", "workEntry|classLoader|cachedClasses|connectionHandler", SIGNAL),
+            new FieldRule("field.weblogic", "weblogic", "weblogic\\.work\\.ExecuteThread|weblogic\\.servlet\\.internal\\..*", "workEntry|classLoader|cachedClasses|connectionHandler|filterManager|filterPatternList|servletMapping|eventsManager|requestListeners", SIGNAL),
             new FieldRule("field.jetty", "jetty", ".*", "_filterPathMappings|_servletHandler", SIGNAL),
             new FieldRule("field.netty", "netty", "io\\.netty\\..*|reactor\\.netty\\..*|.*Netty.*|.*Channel.*|.*Handler.*", "pipeline|handlerClass|doOnChannelInit|requestBody", SIGNAL),
             new FieldRule("field.WebSphere", "WebSphere", ".*", "currentThreadsIExtendedRequest|wsThreadLocals", SIGNAL),
@@ -110,10 +118,6 @@ public final class BytecodeRules {
 
         public boolean matches(String owner, String field) {
             return owner != null && field != null && ownerPattern.matcher(owner).matches() && fieldPattern.matcher(field).matches();
-        }
-
-        public boolean matchesFieldName(String field) {
-            return field != null && fieldPattern.matcher(field).matches();
         }
 
         public String getId() {

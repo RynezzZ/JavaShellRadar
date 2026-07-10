@@ -37,19 +37,6 @@ public class FieldAccessDetector implements Detector {
                                 }
                             }
                         }
-
-                        public void visitLdcInsn(Object value) {
-                            if (!(value instanceof String)) {
-                                return;
-                            }
-                            String fieldName = (String) value;
-                            for (int i = 0; i < BytecodeRules.FIELD_RULES.length; i++) {
-                                BytecodeRules.FieldRule rule = BytecodeRules.FIELD_RULES[i];
-                                if (rule.matchesFieldName(fieldName)) {
-                                    matched.add(rule.getId() + "|" + rule.getTag() + "|" + rule.getScore() + "|string constant " + fieldName);
-                                }
-                            }
-                        }
                     };
                 }
             }, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);

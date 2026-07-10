@@ -1,6 +1,7 @@
 package com.rynez.javashellradar.agent.common;
 
 import com.rynez.javashellradar.detector.DetectionContext;
+import com.rynez.javashellradar.agent.utils.LogUtils;
 
 import java.lang.reflect.Array;
 import java.lang.reflect.Field;
@@ -8,6 +9,8 @@ import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
+import java.lang.management.ManagementFactory;
+import javax.management.MBeanServer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -21,7 +24,12 @@ import java.util.Set;
 public class RuntimeComponentScanner {
     private static final int MAX_CONTEXT_GRAPH_DEPTH = 8;
     private static final int MAX_DIAGNOSTICS = 200;
+    private static final int MAX_TOMCAT_GRAPH_NODES = 20000;
+    private static final long MAX_TOMCAT_GRAPH_SCAN_MS = 30000L;
     private static final List<String> diagnostics = new ArrayList<String>();
+    private static long tomcatGraphScanStarted;
+    private static int tomcatGraphNodes;
+    private static boolean tomcatGraphLimitLogged;
 
     public static Map<Class<?>, List<ComponentDescriptor>> scan() {
         return scan(null);
@@ -30,10 +38,21 @@ public class RuntimeComponentScanner {
     public static Map<Class<?>, List<ComponentDescriptor>> scan(Class[] loadedClasses) {
         diagnostics.clear();
         Map<Class<?>, List<ComponentDescriptor>> components = new LinkedHashMap<Class<?>, List<ComponentDescriptor>>();
+        LogUtils.progress("Runtime scan stage started: Tomcat/TongWeb");
         scanTomcat(loadedClasses, components);
+        LogUtils.progress("Runtime scan stage completed: Tomcat/TongWeb");
+        LogUtils.progress("Runtime scan stage started: Jetty");
         scanJetty(loadedClasses, components);
+        LogUtils.progress("Runtime scan stage completed: Jetty");
+        LogUtils.progress("Runtime scan stage started: Undertow");
         scanUndertow(loadedClasses, components);
+        LogUtils.progress("Runtime scan stage completed: Undertow");
+        LogUtils.progress("Runtime scan stage started: Netty/WebFlux");
         scanNetty(loadedClasses, components);
+        LogUtils.progress("Runtime scan stage completed: Netty/WebFlux");
+        LogUtils.progress("Runtime scan stage started: WebLogic");
+        scanWebLogic(components);
+        LogUtils.progress("Runtime scan stage completed: WebLogic");
         diag("runtime.component.class.count=" + components.size());
         return components;
     }
@@ -43,8 +62,16 @@ public class RuntimeComponentScanner {
     }
 
     private static void scanTomcat(Class[] loadedClasses, Map<Class<?>, List<ComponentDescriptor>> components) {
+        tomcatGraphScanStarted = System.currentTimeMillis();
+        tomcatGraphNodes = 0;
+        tomcatGraphLimitLogged = false;
+        LogUtils.progress("Runtime scan: locating Tomcat/TongWeb contexts");
         Set<Object> contexts = findTomcatContexts(loadedClasses);
+        LogUtils.progress("Runtime scan: Tomcat/TongWeb contexts found: " + contexts.size());
         for (Object context : contexts) {
+            if (tomcatGraphScanLimitReached()) {
+                break;
+            }
             String contextName = contextName(context);
             scanTomcatFilters(context, contextName, components);
             scanTomcatServlets(context, contextName, components);
@@ -57,8 +84,12 @@ public class RuntimeComponentScanner {
 
     private static Set<Object> findTomcatContexts(Class[] loadedClasses) {
         Set<Object> contexts = new LinkedHashSet<Object>();
+        LogUtils.progress("Runtime scan: inspecting webapp classloaders");
         addContextsFromLoadedClassLoaders(loadedClasses, contexts);
+        LogUtils.progress("Runtime scan: webapp classloaders inspected");
+        LogUtils.progress("Runtime scan: enumerating container threads");
         Set<Thread> threads = Thread.getAllStackTraces().keySet();
+        LogUtils.progress("Runtime scan: container threads enumerated: " + threads.size());
         for (Thread thread : threads) {
             if (thread == null) {
                 continue;
@@ -67,9 +98,7 @@ public class RuntimeComponentScanner {
             if (threadName != null && threadName.indexOf("ContainerBackgroundProcessor") >= 0) {
                 try {
                     Object target = getFieldValue(thread, "target");
-                    collectTomcatContexts(target, contexts, identitySet(), 0);
                     Object outer = getFieldValue(target, "this$0");
-                    collectTomcatContexts(outer, contexts, identitySet(), 0);
                     Object childrenMap = getFieldValue(outer, "children");
                     addContextsFromChildren(childrenMap, contexts);
                 } catch (Throwable ignored) {
@@ -78,7 +107,6 @@ public class RuntimeComponentScanner {
             if (threadName != null && threadName.indexOf("Poller") >= 0 && threadName.indexOf("ajp") < 0) {
                 try {
                     Object target = getFieldValue(thread, "target");
-                    collectTomcatContexts(target, contexts, identitySet(), 0);
                     Object endpoint = getFieldValue(target, "this$0");
                     Object handler = getFieldValue(endpoint, "handler");
                     Object proto = getFieldValue(handler, "proto");
@@ -133,49 +161,50 @@ public class RuntimeComponentScanner {
         }
         Object resources = null;
         try {
-            resources = invoke(loader, "getResources", null, null);
-            diag("loader.getResources type=" + typeName(resources));
+            resources = getFieldValue(loader, "resources");
+            diag("loader.resources field type=" + typeName(resources));
         } catch (Throwable ignored) {
-            diag("loader.getResources failed=" + ignored.getClass().getName());
+            diag("loader.resources field failed=" + ignored.getClass().getName());
         }
         if (resources == null) {
             try {
-                resources = getFieldValue(loader, "resources");
-                diag("loader.resources field type=" + typeName(resources));
+                resources = invoke(loader, "getResources", null, null);
+                diag("loader.getResources type=" + typeName(resources));
             } catch (Throwable ignored) {
-                diag("loader.resources field failed=" + ignored.getClass().getName());
+                diag("loader.getResources failed=" + ignored.getClass().getName());
             }
         }
         if (resources == null) {
             diag("loader.resources empty");
             return;
         }
-        collectTomcatContexts(resources, contexts, identitySet(), 0);
         Object context = null;
         try {
-            context = invoke(resources, "getContext", null, null);
-            diag("resources.getContext type=" + typeName(context));
+            context = getFieldValue(resources, "context");
+            diag("resources.context field type=" + typeName(context));
         } catch (Throwable ignored) {
-            diag("resources.getContext failed=" + ignored.getClass().getName());
+            diag("resources.context field failed=" + ignored.getClass().getName());
         }
         if (context == null) {
             try {
-                context = getFieldValue(resources, "context");
-                diag("resources.context field type=" + typeName(context));
+                context = invoke(resources, "getContext", null, null);
+                diag("resources.getContext type=" + typeName(context));
             } catch (Throwable ignored) {
-                diag("resources.context field failed=" + ignored.getClass().getName());
+                diag("resources.getContext failed=" + ignored.getClass().getName());
             }
         }
         if (isTomcatContext(context)) {
             contexts.add(context);
             diag("context.added class=" + context.getClass().getName() + " hash=" + Integer.toHexString(System.identityHashCode(context)));
+        } else if (!isTongWebObject(resources)) {
+            collectTomcatContexts(resources, contexts, identitySet(), 0);
         } else {
             diag("context.not-tomcat type=" + typeName(context));
         }
     }
 
     private static void addContextsFromChildren(Object childrenMap, Set<Object> contexts) {
-        if (childrenMap == null) {
+        if (childrenMap == null || tomcatGraphScanLimitReached()) {
             return;
         }
         if (isTomcatContext(childrenMap)) {
@@ -185,6 +214,9 @@ public class RuntimeComponentScanner {
         if (childrenMap instanceof Map) {
             Map map = (Map) childrenMap;
             for (Object child : map.values()) {
+                if (tomcatGraphScanLimitReached()) {
+                    break;
+                }
                 addContextsFromChildren(child, contexts);
             }
             return;
@@ -196,10 +228,11 @@ public class RuntimeComponentScanner {
     }
 
     private static void collectTomcatContexts(Object object, Set<Object> contexts, Set<Object> visited, int depth) {
-        if (object == null || depth > MAX_CONTEXT_GRAPH_DEPTH || visited.contains(object)) {
+        if (object == null || depth > MAX_CONTEXT_GRAPH_DEPTH || visited.contains(object) || tomcatGraphScanLimitReached()) {
             return;
         }
         visited.add(object);
+        tomcatGraphNodes += 1;
         if (isTomcatContext(object)) {
             contexts.add(object);
         }
@@ -217,12 +250,18 @@ public class RuntimeComponentScanner {
         if (object instanceof Map) {
             Map map = (Map) object;
             for (Object value : map.values()) {
+                if (tomcatGraphScanLimitReached()) {
+                    break;
+                }
                 collectTomcatContexts(value, contexts, visited, depth + 1);
             }
             return;
         }
         if (object instanceof Iterable) {
             for (Object value : (Iterable) object) {
+                if (tomcatGraphScanLimitReached()) {
+                    break;
+                }
                 collectTomcatContexts(value, contexts, visited, depth + 1);
             }
             return;
@@ -251,6 +290,21 @@ public class RuntimeComponentScanner {
         }
     }
 
+    private static boolean tomcatGraphScanLimitReached() {
+        if (tomcatGraphScanStarted == 0L) {
+            return false;
+        }
+        boolean reached = tomcatGraphNodes >= MAX_TOMCAT_GRAPH_NODES
+                || System.currentTimeMillis() - tomcatGraphScanStarted > MAX_TOMCAT_GRAPH_SCAN_MS;
+        if (reached && !tomcatGraphLimitLogged) {
+            tomcatGraphLimitLogged = true;
+            diag("tomcat.graph.scan.limit reached, nodes=" + tomcatGraphNodes
+                    + ", elapsedMs=" + (System.currentTimeMillis() - tomcatGraphScanStarted));
+            LogUtils.progress("Runtime scan: Tomcat/TongWeb graph limit reached; continuing with partial runtime discovery");
+        }
+        return reached;
+    }
+
     private static Set<Object> identitySet() {
         return Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>());
     }
@@ -263,13 +317,19 @@ public class RuntimeComponentScanner {
         return name.startsWith("org.apache.catalina.")
                 || name.startsWith("org.apache.coyote.")
                 || name.startsWith("org.apache.tomcat.")
+                || name.startsWith("com.tongweb.")
                 || name.startsWith("org.springframework.boot.web.embedded.tomcat.");
+    }
+
+    private static boolean isTongWebObject(Object object) {
+        return object != null && object.getClass().getName().startsWith("com.tongweb.");
     }
 
     private static boolean isWebappClassLoader(ClassLoader loader) {
         String name = loader.getClass().getName();
         return name.indexOf("WebappClassLoader") >= 0
                 || name.indexOf("ParallelWebappClassLoader") >= 0
+                || name.indexOf("TongWeb") >= 0
                 || name.indexOf("LaunchedURLClassLoader") >= 0
                 || name.indexOf("org.eclipse.jetty.webapp.WebAppClassLoader") >= 0;
     }
@@ -282,13 +342,19 @@ public class RuntimeComponentScanner {
         while (clazz != null && clazz != Object.class) {
             String name = clazz.getName();
             if (name.indexOf("StandardContext") >= 0
+                    || name.indexOf("ThorStandardContext") >= 0
+                    || "com.tongweb.catalina.core.ApplicationContext".equals(name)
                     || name.indexOf("TomcatEmbeddedContext") >= 0
                     || "org.apache.catalina.core.ContainerBase".equals(name)) {
                 return true;
             }
             Class[] interfaces = clazz.getInterfaces();
             for (int i = 0; i < interfaces.length; i++) {
-                if ("org.apache.catalina.Context".equals(interfaces[i].getName())) {
+                String interfaceName = interfaces[i].getName();
+                if ("org.apache.catalina.Context".equals(interfaceName)
+                        || "com.tongweb.catalina.Context".equals(interfaceName)
+                        || "com.tongweb.web.thor.Context".equals(interfaceName)
+                        || "com.tongweb.server.Context".equals(interfaceName)) {
                     return true;
                 }
             }
@@ -320,7 +386,8 @@ public class RuntimeComponentScanner {
                 }
                 if (filter != null) {
                     String filterName = String.valueOf(entry.getKey());
-                    add(components, filter.getClass(), new ComponentDescriptor("Tomcat", "Filter", "filterConfigs/filterMaps",
+                    String container = servletContainerName(context);
+                    add(components, filter.getClass(), new ComponentDescriptor(container, "Filter", "filterConfigs/filterMaps",
                             contextName, filterName, findFilterPatterns(context, filterName), "Filter instance is registered in StandardContext"));
                 }
             }
@@ -370,7 +437,8 @@ public class RuntimeComponentScanner {
                 }
                 Class servletClass = instance == null ? resolveServletClass(context, wrapper) : instance.getClass();
                 if (servletClass != null) {
-                    add(components, servletClass, new ComponentDescriptor("Tomcat", "Servlet", "children/servletMappings",
+                    String container = servletContainerName(context);
+                    add(components, servletClass, new ComponentDescriptor(container, "Servlet", "children/servletMappings",
                             contextName, servletName, findServletMappings(context, servletName), "Servlet wrapper is registered in StandardContext"));
                 }
                 scanSpringMvcFromServlet(instance, contextName, components);
@@ -846,7 +914,7 @@ public class RuntimeComponentScanner {
             for (int i = 0; i < list.size(); i++) {
                 Object listener = list.get(i);
                 if (listener != null) {
-                    add(components, listener.getClass(), new ComponentDescriptor("Tomcat", "Listener", registry,
+                    add(components, listener.getClass(), new ComponentDescriptor(containerNameFromContext(contextName), "Listener", registry,
                             contextName, listener.getClass().getName(), "#" + i, "Listener instance is registered in StandardContext"));
                 }
             }
@@ -857,7 +925,7 @@ public class RuntimeComponentScanner {
             for (int i = 0; i < length; i++) {
                 Object listener = Array.get(listeners, i);
                 if (listener != null) {
-                    add(components, listener.getClass(), new ComponentDescriptor("Tomcat", "Listener", registry,
+                    add(components, listener.getClass(), new ComponentDescriptor(containerNameFromContext(contextName), "Listener", registry,
                             contextName, listener.getClass().getName(), "#" + i, "Listener instance is registered in StandardContext"));
                 }
             }
@@ -891,13 +959,14 @@ public class RuntimeComponentScanner {
         if (valve == null) {
             return;
         }
-        add(components, valve.getClass(), new ComponentDescriptor("Tomcat", "Valve", registry,
+        String container = containerNameFromContext(contextName);
+        add(components, valve.getClass(), new ComponentDescriptor(container, "Valve", registry,
                 contextName, valve.getClass().getName(), mapping, "Valve instance is registered in Pipeline"));
         if (Proxy.isProxyClass(valve.getClass())) {
             try {
                 InvocationHandler handler = Proxy.getInvocationHandler(valve);
                 if (handler != null) {
-                    ComponentDescriptor descriptor = new ComponentDescriptor("Tomcat", "ProxyValve", registry,
+                    ComponentDescriptor descriptor = new ComponentDescriptor(container, "ProxyValve", registry,
                             contextName, handler.getClass().getName(), mapping, "JDK proxy Valve invocation handler is registered in Pipeline");
                     descriptor.strong = true;
                     add(components, handler.getClass(), descriptor);
@@ -913,7 +982,7 @@ public class RuntimeComponentScanner {
         try {
             Object value = getFieldValue(owner, fieldName);
             if (value != null) {
-                add(components, value.getClass(), new ComponentDescriptor("Tomcat", "ProxyValve", registry,
+                add(components, value.getClass(), new ComponentDescriptor(containerNameFromContext(contextName), "ProxyValve", registry,
                         contextName, fieldName, "", detail));
             }
         } catch (Throwable ignored) {
@@ -1832,6 +1901,204 @@ public class RuntimeComponentScanner {
         return name != null && (name.indexOf("reactor-http") >= 0 || name.indexOf("Netty") >= 0 || name.indexOf("netty") >= 0);
     }
 
+    private static void scanWebLogic(Map<Class<?>, List<ComponentDescriptor>> components) {
+        Set<Object> contexts = findWebLogicContexts();
+        for (Object context : contexts) {
+            String contextName = webLogicContextName(context);
+            scanWebLogicFilters(context, contextName, components);
+            scanWebLogicServlets(context, contextName, components);
+            scanWebLogicListeners(context, contextName, components);
+        }
+        if (!contexts.isEmpty()) {
+            diag("weblogic.context.count=" + contexts.size());
+        }
+    }
+
+    private static Set<Object> findWebLogicContexts() {
+        Set<Object> contexts = new LinkedHashSet<Object>();
+        try {
+            MBeanServer server = ManagementFactory.getPlatformMBeanServer();
+            Object objects = getFieldValue(server, "objectsByObjectName");
+            if (objects instanceof Map) {
+                Map map = (Map) objects;
+                for (Object entryObject : map.entrySet()) {
+                    Map.Entry entry = (Map.Entry) entryObject;
+                    String key = String.valueOf(entry.getKey());
+                    if (key.indexOf("Type=WebAppComponentRuntime") < 0) {
+                        continue;
+                    }
+                    Object managedResource = getFieldValueQuietly(entry.getValue(), "managedResource");
+                    Object context = getFieldValueQuietly(managedResource, "context");
+                    if (isWebLogicContext(context)) {
+                        contexts.add(context);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        Set<Thread> threads = Thread.getAllStackTraces().keySet();
+        for (Thread thread : threads) {
+            try {
+                Object workEntry = getFieldValue(thread, "workEntry");
+                Object request = getFieldValueQuietly(getFieldValueQuietly(workEntry, "connectionHandler"), "request");
+                if (request == null) {
+                    request = workEntry;
+                }
+                Object context = getFieldValueQuietly(request, "context");
+                if (isWebLogicContext(context)) {
+                    contexts.add(context);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return contexts;
+    }
+
+    private static boolean isWebLogicContext(Object context) {
+        if (context == null) {
+            return false;
+        }
+        Class clazz = context.getClass();
+        while (clazz != null && clazz != Object.class) {
+            if ("weblogic.servlet.internal.WebAppServletContext".equals(clazz.getName())) {
+                return true;
+            }
+            clazz = clazz.getSuperclass();
+        }
+        return false;
+    }
+
+    private static void scanWebLogicFilters(Object context, String contextName, Map<Class<?>, List<ComponentDescriptor>> components) {
+        Object filterManager = invokeQuietly(context, "getFilterManager");
+        if (filterManager == null) {
+            filterManager = getFieldValueQuietly(context, "filterManager");
+        }
+        Object filters = getFieldValueQuietly(filterManager, "filters");
+        if (filters instanceof Map) {
+            Map map = (Map) filters;
+            for (Object entryObject : map.entrySet()) {
+                Map.Entry entry = (Map.Entry) entryObject;
+                String filterName = safeString(entry.getKey());
+                Object filterInfo = entry.getValue();
+                Class filterClass = webLogicFilterClass(context, filterInfo);
+                if (filterClass != null) {
+                    ComponentDescriptor descriptor = new ComponentDescriptor("WebLogic", "Filter", "FilterManager.filters",
+                            contextName, filterName, webLogicFilterPatterns(filterManager, filterName), "WebLogic Filter is registered in FilterManager");
+                    descriptor.strong = noCodeSource(filterClass);
+                    add(components, filterClass, descriptor);
+                }
+            }
+        }
+    }
+
+    private static Class webLogicFilterClass(Object context, Object filterInfo) {
+        Object filter = firstAvailable(filterInfo, new String[]{"getFilter"}, new String[]{"filter", "filterInstance", "instance"});
+        if (filter != null) {
+            return filter.getClass();
+        }
+        Object className = firstAvailable(filterInfo, new String[]{"getFilterClassName", "getClassName"}, new String[]{"filterClassName", "className", "filterClass"});
+        if (className instanceof Class) {
+            return (Class) className;
+        }
+        return loadWith(webLogicClassLoader(context), safeString(className));
+    }
+
+    private static String webLogicFilterPatterns(Object filterManager, String filterName) {
+        List<String> values = new ArrayList<String>();
+        Object patterns = getFieldValueQuietly(filterManager, "filterPatternList");
+        for (Object pattern : valuesOf(patterns)) {
+            String currentName = safeString(firstAvailable(pattern, new String[]{"getFilterName", "getName"}, new String[]{"filterName", "name"}));
+            if (filterName.length() > 0 && currentName.length() > 0 && !filterName.equals(currentName)) {
+                continue;
+            }
+            Object mapping = firstAvailable(pattern, new String[]{"getPattern", "getUrlPattern", "getMapping"}, new String[]{"pattern", "urlPattern", "mapping"});
+            if (mapping != null) {
+                values.add(String.valueOf(mapping));
+            }
+        }
+        return join(values);
+    }
+
+    private static void scanWebLogicServlets(Object context, String contextName, Map<Class<?>, List<ComponentDescriptor>> components) {
+        Object mapping = invokeQuietly(context, "getServletMapping");
+        if (mapping == null) {
+            mapping = getFieldValueQuietly(context, "servletMapping");
+        }
+        if (!(mapping instanceof Map)) {
+            return;
+        }
+        Map map = (Map) mapping;
+        for (Object entryObject : map.entrySet()) {
+            Map.Entry entry = (Map.Entry) entryObject;
+            String url = safeString(entry.getKey());
+            Object helper = entry.getValue();
+            Object stub = firstAvailable(helper, new String[]{"getServletStub", "getStub"}, new String[]{"servletStub", "stub", "servletStubImpl"});
+            if (stub == null && isWebLogicServletStub(helper)) {
+                stub = helper;
+            }
+            Class servletClass = webLogicServletClass(context, stub);
+            if (servletClass != null) {
+                ComponentDescriptor descriptor = new ComponentDescriptor("WebLogic", "Servlet", "WebAppServletContext.servletMapping",
+                        contextName, webLogicServletName(stub, servletClass), url, "WebLogic Servlet is registered in servletMapping");
+                descriptor.strong = noCodeSource(servletClass);
+                add(components, servletClass, descriptor);
+            }
+        }
+    }
+
+    private static boolean isWebLogicServletStub(Object value) {
+        return value != null && value.getClass().getName().indexOf("ServletStub") >= 0;
+    }
+
+    private static Class webLogicServletClass(Object context, Object stub) {
+        Object servlet = firstAvailable(stub, new String[]{"getServlet"}, new String[]{"servlet", "servletInstance", "instance"});
+        if (servlet != null) {
+            return servlet.getClass();
+        }
+        Object className = firstAvailable(stub, new String[]{"getServletClassName", "getClassName"}, new String[]{"servletClassName", "className", "servletClass"});
+        if (className instanceof Class) {
+            return (Class) className;
+        }
+        return loadWith(webLogicClassLoader(context), safeString(className));
+    }
+
+    private static String webLogicServletName(Object stub, Class servletClass) {
+        Object name = firstAvailable(stub, new String[]{"getServletName", "getName"}, new String[]{"servletName", "name"});
+        String value = safeString(name);
+        return value.length() == 0 && servletClass != null ? servletClass.getName() : value;
+    }
+
+    private static void scanWebLogicListeners(Object context, String contextName, Map<Class<?>, List<ComponentDescriptor>> components) {
+        Object eventsManager = getFieldValueQuietly(context, "eventsManager");
+        Object requestListeners = getFieldValueQuietly(eventsManager, "requestListeners");
+        int index = 0;
+        for (Object listener : valuesOf(requestListeners)) {
+            if (listener == null) {
+                continue;
+            }
+            ComponentDescriptor descriptor = new ComponentDescriptor("WebLogic", "Listener", "eventsManager.requestListeners",
+                    contextName, listener.getClass().getName(), "#" + index, "WebLogic request listener is registered in EventsManager");
+            descriptor.strong = noCodeSource(listener.getClass());
+            add(components, listener.getClass(), descriptor);
+            index += 1;
+        }
+    }
+
+    private static ClassLoader webLogicClassLoader(Object context) {
+        Object loader = invokeQuietly(context, "getClassLoader");
+        if (loader instanceof ClassLoader) {
+            return (ClassLoader) loader;
+        }
+        loader = getFieldValueQuietly(context, "classLoader");
+        return loader instanceof ClassLoader ? (ClassLoader) loader : null;
+    }
+
+    private static String webLogicContextName(Object context) {
+        String path = safeString(invokeQuietly(context, "getContextPath"));
+        String className = context == null ? "" : context.getClass().getName();
+        return path.length() == 0 ? className + "(/)" : className + "(" + path + ")";
+    }
+
     private static String objectId(Object object) {
         return object == null ? "" : object.getClass().getName() + "@" + Integer.toHexString(System.identityHashCode(object));
     }
@@ -2169,6 +2436,17 @@ public class RuntimeComponentScanner {
             return className + "(/)";
         }
         return className + "(" + path + ")";
+    }
+
+    private static String servletContainerName(Object context) {
+        return containerNameFromContext(context == null ? "" : context.getClass().getName());
+    }
+
+    private static String containerNameFromContext(String contextName) {
+        if (contextName == null) {
+            return "Tomcat";
+        }
+        return contextName.indexOf("com.tongweb.") >= 0 ? "TongWeb" : "Tomcat";
     }
 
     private static void appendArrayValues(List<String> values, Object array) {

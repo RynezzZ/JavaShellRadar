@@ -19,6 +19,7 @@ public class ProcessUtils {
     private static String FOUND_JAVA_HOME = null;
     private static final long ATTACH_PROCESS_TIMEOUT_MS = 5 * 60 * 1000L;
     private static final long ATTACH_MONITOR_INTERVAL_MS = 1000L;
+    private static final String[] JAVA_HOME_ENV_NAMES = {"JAVA_HOME", "JDK_HOME"};
 
     @SuppressWarnings("resource")
     public static long select(boolean v, long telnetPortPid, String select) throws InputMismatchException {
@@ -34,7 +35,12 @@ public class ProcessUtils {
         }
 
         if (processMap.isEmpty()) {
-            AnsiLog.info("Can not find java process. Try to pass <pid> in command line.");
+            if (findJps() == null) {
+                AnsiLog.error("Cannot list Java processes because jps is unavailable in the current runtime.");
+                AnsiLog.info("Start JavaShellRadar with a JDK java.exe, or set JAVA_HOME/JDK_HOME to a JDK. You can also pass -p <pid> after switching to a JDK.");
+            } else {
+                AnsiLog.info("Can not find java process. Try to pass <pid> in command line.");
+            }
             return -1;
         }
 
@@ -98,6 +104,8 @@ public class ProcessUtils {
         File jpsFile = findJps();
         if (jpsFile != null) {
             jps = jpsFile.getAbsolutePath();
+        } else {
+            AnsiLog.warn("Java process listing requires jps. No JDK jps was found from java.home, JAVA_HOME, or JDK_HOME; the command may return an empty process list.");
         }
 
         AnsiLog.debug("Try use jps to lis java process, jps: " + jps);
@@ -139,25 +147,12 @@ public class ProcessUtils {
     }
 
     private static File findJps() {
-        // Try to find jps under java.home and System env JAVA_HOME
-        String javaHome = System.getProperty("java.home");
-        String[] paths = { "bin/jps", "bin/jps.exe", "../bin/jps", "../bin/jps.exe" };
-
         List<File> jpsList = new ArrayList<File>();
-        for (String path : paths) {
-            File jpsFile = new File(javaHome, path);
-            if (jpsFile.exists()) {
-                AnsiLog.debug("Found jps: " + jpsFile.getAbsolutePath());
-                jpsList.add(jpsFile);
-            }
-        }
-
-        if (jpsList.isEmpty()) {
-            AnsiLog.debug("Can not find jps under :" + javaHome);
-            String javaHomeEnv = System.getenv("JAVA_HOME");
-            AnsiLog.debug("Try to find jps under env JAVA_HOME :" + javaHomeEnv);
-            for (String path : paths) {
-                File jpsFile = new File(javaHomeEnv, path);
+        for (File javaHome : javaHomeCandidates()) {
+            File[] paths = isWindows()
+                    ? new File[] {new File(javaHome, "bin/jps.exe")}
+                    : new File[] {new File(javaHome, "bin/jps")};
+            for (File jpsFile : paths) {
                 if (jpsFile.exists()) {
                     AnsiLog.debug("Found jps: " + jpsFile.getAbsolutePath());
                     jpsList.add(jpsFile);
@@ -166,7 +161,7 @@ public class ProcessUtils {
         }
 
         if (jpsList.isEmpty()) {
-            AnsiLog.debug("Can not find jps under current java home: " + javaHome);
+            AnsiLog.debug("Can not find jps under the discovered JDK candidates.");
             return null;
         }
 
@@ -192,69 +187,97 @@ public class ProcessUtils {
     }
 
     /**
-     * <pre>
-     * 1. Try to find java home from System Property java.home
-     * 2. If jdk > 8, FOUND_JAVA_HOME set to java.home
-     * 3. If jdk <= 8, try to find tools.jar under java.home
-     * 4. If tools.jar do not exists under java.home, try to find System env JAVA_HOME
-     * 5. If jdk <= 8 and tools.jar do not exists under JAVA_HOME, throw IllegalArgumentException
-     * </pre>
-     *
-     * @return
+     * Resolve a JDK home. Java 8 may report java.home as a JRE directory,
+     * while jps/tools.jar live in a sibling or parent JDK directory.
      */
     public static String findJavaHome() {
         if (FOUND_JAVA_HOME != null) {
             return FOUND_JAVA_HOME;
         }
 
-        String javaHome = System.getProperty("java.home");
-
         if (JavaVersionUtils.isLessThanJava9()) {
-            File toolsJar = new File(javaHome, "lib/tools.jar");
-            if (!toolsJar.exists()) {
-                toolsJar = new File(javaHome, "../lib/tools.jar");
-            }
-            if (!toolsJar.exists()) {
-                // maybe jre
-                toolsJar = new File(javaHome, "../../lib/tools.jar");
-            }
-
-            if (toolsJar.exists()) {
-                FOUND_JAVA_HOME = javaHome;
+            String jdkHome = findJdkHome();
+            if (jdkHome != null) {
+                FOUND_JAVA_HOME = jdkHome;
                 return FOUND_JAVA_HOME;
             }
+        } else {
+            FOUND_JAVA_HOME = canonicalPath(new File(System.getProperty("java.home")));
+        }
 
-            if (!toolsJar.exists()) {
-                AnsiLog.debug("Can not find tools.jar under java.home: " + javaHome);
-                String javaHomeEnv = System.getenv("JAVA_HOME");
-                if (javaHomeEnv != null && !javaHomeEnv.isEmpty()) {
-                    AnsiLog.debug("Try to find tools.jar in System Env JAVA_HOME: " + javaHomeEnv);
-                    // $JAVA_HOME/lib/tools.jar
-                    toolsJar = new File(javaHomeEnv, "lib/tools.jar");
-                    if (!toolsJar.exists()) {
-                        // maybe jre
-                        toolsJar = new File(javaHomeEnv, "../lib/tools.jar");
+        String javaHome = System.getProperty("java.home");
+        throw new IllegalArgumentException("JavaShellRadar requires a JDK for Java 8 attach (tools.jar). "
+                + "No JDK was found from java.home=" + javaHome
+                + ", JAVA_HOME, or JDK_HOME. Start with the JDK java executable, "
+                + "for example: <jdk>\\bin\\java.exe -jar javashellradar.jar");
+    }
+
+    private static String findJdkHome() {
+        for (File candidate : javaHomeCandidates()) {
+            if (new File(candidate, "lib/tools.jar").exists()) {
+                return canonicalPath(candidate);
+            }
+        }
+        return null;
+    }
+
+    private static List<File> javaHomeCandidates() {
+        LinkedHashMap<String, File> candidates = new LinkedHashMap<String, File>();
+        addJavaHomeCandidate(candidates, System.getProperty("java.home"));
+        for (String envName : JAVA_HOME_ENV_NAMES) {
+            addJavaHomeCandidate(candidates, System.getenv(envName));
+        }
+
+        List<File> initial = new ArrayList<File>(candidates.values());
+        for (File candidate : initial) {
+            File parent = candidate.getParentFile();
+            if (parent == null) {
+                continue;
+            }
+            String name = candidate.getName();
+            if (name.toLowerCase(Locale.ENGLISH).startsWith("jre")) {
+                String suffix = name.substring(3);
+                addJavaHomeCandidate(candidates, new File(parent, "jdk" + suffix).getPath());
+                addJavaHomeCandidate(candidates, parent.getPath());
+            }
+            File[] siblings = parent.listFiles();
+            if (siblings != null) {
+                for (File sibling : siblings) {
+                    if (sibling.isDirectory() && sibling.getName().toLowerCase(Locale.ENGLISH).startsWith("jdk")) {
+                        addJavaHomeCandidate(candidates, sibling.getPath());
                     }
                 }
-
-                if (toolsJar.exists()) {
-                    AnsiLog.info("Found java home from System Env JAVA_HOME: " + javaHomeEnv);
-                    FOUND_JAVA_HOME = javaHomeEnv;
-                    return FOUND_JAVA_HOME;
-                }
-
-                throw new IllegalArgumentException("Can not find tools.jar under java home: " + javaHome
-                        + ", please try to start arthas-boot with full path java. Such as /opt/jdk/bin/java -jar arthas-boot.jar");
             }
-        } else {
-            FOUND_JAVA_HOME = javaHome;
         }
-        return FOUND_JAVA_HOME;
+        return new ArrayList<File>(candidates.values());
+    }
+
+    private static void addJavaHomeCandidate(Map<String, File> candidates, String path) {
+        if (path == null || path.trim().isEmpty()) {
+            return;
+        }
+        File file = new File(path);
+        candidates.put(canonicalPath(file), file);
+    }
+
+    private static String canonicalPath(File file) {
+        try {
+            return file.getCanonicalPath();
+        } catch (IOException ignored) {
+            return file.getAbsolutePath();
+        }
+    }
+
+    private static boolean isWindows() {
+        String osName = System.getProperty("os.name");
+        return osName != null && osName.toLowerCase(Locale.ENGLISH).startsWith("windows");
     }
 
     private static File findJava() {
         String javaHome = findJavaHome();
-        String[] paths = { "bin/java", "bin/java.exe", "../bin/java", "../bin/java.exe" };
+        String[] paths = isWindows()
+                ? new String[] { "bin/java.exe", "../bin/java.exe" }
+                : new String[] { "bin/java", "../bin/java" };
 
         List<File> javaList = new ArrayList<File>();
         for (String path : paths) {
