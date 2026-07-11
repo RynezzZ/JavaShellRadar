@@ -36,22 +36,28 @@ public class RuntimeComponentScanner {
     }
 
     public static Map<Class<?>, List<ComponentDescriptor>> scan(Class[] loadedClasses) {
+        ScanControl.checkpoint();
         diagnostics.clear();
         Map<Class<?>, List<ComponentDescriptor>> components = new LinkedHashMap<Class<?>, List<ComponentDescriptor>>();
         LogUtils.progress("Runtime scan stage started: Tomcat/TongWeb");
         scanTomcat(loadedClasses, components);
+        ScanControl.checkpoint();
         LogUtils.progress("Runtime scan stage completed: Tomcat/TongWeb");
         LogUtils.progress("Runtime scan stage started: Jetty");
         scanJetty(loadedClasses, components);
+        ScanControl.checkpoint();
         LogUtils.progress("Runtime scan stage completed: Jetty");
         LogUtils.progress("Runtime scan stage started: Undertow");
         scanUndertow(loadedClasses, components);
+        ScanControl.checkpoint();
         LogUtils.progress("Runtime scan stage completed: Undertow");
         LogUtils.progress("Runtime scan stage started: Netty/WebFlux");
         scanNetty(loadedClasses, components);
+        ScanControl.checkpoint();
         LogUtils.progress("Runtime scan stage completed: Netty/WebFlux");
         LogUtils.progress("Runtime scan stage started: WebLogic");
         scanWebLogic(components);
+        ScanControl.checkpoint();
         LogUtils.progress("Runtime scan stage completed: WebLogic");
         diag("runtime.component.class.count=" + components.size());
         return components;
@@ -69,6 +75,7 @@ public class RuntimeComponentScanner {
         Set<Object> contexts = findTomcatContexts(loadedClasses);
         LogUtils.progress("Runtime scan: Tomcat/TongWeb contexts found: " + contexts.size());
         for (Object context : contexts) {
+            ScanControl.checkpoint();
             if (tomcatGraphScanLimitReached()) {
                 break;
             }
@@ -91,6 +98,7 @@ public class RuntimeComponentScanner {
         Set<Thread> threads = Thread.getAllStackTraces().keySet();
         LogUtils.progress("Runtime scan: container threads enumerated: " + threads.size());
         for (Thread thread : threads) {
+            ScanControl.checkpoint();
             if (thread == null) {
                 continue;
             }
@@ -136,6 +144,7 @@ public class RuntimeComponentScanner {
         }
         Set<Object> loaders = identitySet();
         for (int i = 0; i < loadedClasses.length; i++) {
+            ScanControl.checkpoint();
             Class clazz = loadedClasses[i];
             if (clazz == null) {
                 continue;
@@ -291,6 +300,7 @@ public class RuntimeComponentScanner {
     }
 
     private static boolean tomcatGraphScanLimitReached() {
+        ScanControl.checkpoint();
         if (tomcatGraphScanStarted == 0L) {
             return false;
         }
@@ -785,7 +795,7 @@ public class RuntimeComponentScanner {
             return;
         }
         if (handler instanceof String) {
-            Object bean = springBean(applicationContext, (String) handler);
+            Object bean = springBeanReference(applicationContext, (String) handler);
             if (bean != null) {
                 addSpringHandlerObject(bean, mapping, applicationContext, contextName, components, registry, visited, depth + 1);
             }
@@ -2180,6 +2190,7 @@ public class RuntimeComponentScanner {
     }
 
     private static List<Object> valuesOf(Object value) {
+        ScanControl.checkpoint();
         List<Object> values = new ArrayList<Object>();
         if (value == null) {
             return values;
@@ -2187,6 +2198,7 @@ public class RuntimeComponentScanner {
         if (value.getClass().isArray()) {
             int length = Array.getLength(value);
             for (int i = 0; i < length; i++) {
+                ScanControl.checkpoint();
                 Object item = Array.get(value, i);
                 if (item != null) {
                     values.add(item);
@@ -2200,6 +2212,7 @@ public class RuntimeComponentScanner {
         }
         if (value instanceof Iterable) {
             for (Object item : (Iterable) value) {
+                ScanControl.checkpoint();
                 if (item != null) {
                     values.add(item);
                 }
@@ -2292,6 +2305,7 @@ public class RuntimeComponentScanner {
     }
 
     private static void add(Map<Class<?>, List<ComponentDescriptor>> components, Class clazz, ComponentDescriptor descriptor) {
+        ScanControl.checkpoint();
         if (clazz == null || descriptor == null) {
             return;
         }
@@ -2413,12 +2427,103 @@ public class RuntimeComponentScanner {
         }
     }
 
-    private static Object springBean(Object applicationContext, String beanName) {
+    private static Object springBeanReference(Object applicationContext, String beanName) {
         if (applicationContext == null || beanName == null || beanName.length() == 0) {
             return null;
         }
+        String canonicalName = beanName.charAt(0) == '&' ? beanName.substring(1) : beanName;
+        Object beanFactory = getFieldValueQuietly(applicationContext, "beanFactory");
+        if (beanFactory == null) {
+            beanFactory = invokeQuietly(applicationContext, "getBeanFactory");
+        }
+        Object singleton = springExistingSingleton(beanFactory, canonicalName);
+        if (singleton != null) {
+            return singleton;
+        }
+        Class beanType = springBeanTypeWithoutInitialization(beanFactory, applicationContext, canonicalName);
+        if (beanType != null) {
+            return beanType;
+        }
+        diag("spring.bean.unresolved-without-initialization name=" + canonicalName);
+        return null;
+    }
+
+    private static Object springExistingSingleton(Object beanFactory, String beanName) {
+        if (beanFactory == null) {
+            return null;
+        }
+        Object singletonObjects = getFieldValueQuietly(beanFactory, "singletonObjects");
+        if (singletonObjects instanceof Map) {
+            return ((Map) singletonObjects).get(beanName);
+        }
+        return null;
+    }
+
+    private static Class springBeanTypeWithoutInitialization(Object beanFactory, Object applicationContext, String beanName) {
+        if (beanFactory != null) {
+            try {
+                Object type = invoke(beanFactory, "getType", new Class[]{String.class, Boolean.TYPE},
+                        new Object[]{beanName, Boolean.FALSE});
+                if (type instanceof Class) {
+                    return (Class) type;
+                }
+            } catch (Throwable ignored) {
+            }
+            Object definitions = getFieldValueQuietly(beanFactory, "beanDefinitionMap");
+            if (definitions instanceof Map) {
+                Object definition = ((Map) definitions).get(beanName);
+                Class definitionClass = springBeanDefinitionClass(definition, beanFactory, applicationContext);
+                if (definitionClass != null) {
+                    return definitionClass;
+                }
+            }
+            try {
+                Object type = invoke(beanFactory, "getType", new Class[]{String.class}, new Object[]{beanName});
+                if (type instanceof Class) {
+                    diag("spring.bean.type-resolved-with-legacy-metadata-access name=" + beanName);
+                    return (Class) type;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static Class springBeanDefinitionClass(Object definition, Object beanFactory, Object applicationContext) {
+        if (definition == null) {
+            return null;
+        }
+        Object factoryMethodName = invokeQuietly(definition, "getFactoryMethodName");
+        if (factoryMethodName != null && String.valueOf(factoryMethodName).length() > 0) {
+            return null;
+        }
+        Object beanClass = getFieldValueQuietly(definition, "beanClass");
+        if (beanClass instanceof Class) {
+            return (Class) beanClass;
+        }
+        Object className = invokeQuietly(definition, "getBeanClassName");
+        if (className == null) {
+            className = getFieldValueQuietly(definition, "beanClassName");
+        }
+        if (className == null) {
+            return null;
+        }
+        ClassLoader loader = null;
+        Object candidate = getFieldValueQuietly(beanFactory, "beanClassLoader");
+        if (candidate instanceof ClassLoader) {
+            loader = (ClassLoader) candidate;
+        }
+        if (loader == null) {
+            Object contextLoader = invokeQuietly(applicationContext, "getClassLoader");
+            if (contextLoader instanceof ClassLoader) {
+                loader = (ClassLoader) contextLoader;
+            }
+        }
+        if (loader == null) {
+            loader = applicationContext.getClass().getClassLoader();
+        }
         try {
-            return invoke(applicationContext, "getBean", new Class[]{String.class}, new Object[]{beanName});
+            return Class.forName(String.valueOf(className), false, loader);
         } catch (Throwable ignored) {
             return null;
         }

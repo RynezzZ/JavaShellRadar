@@ -8,6 +8,7 @@ import org.apache.commons.cli.*;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.text.SimpleDateFormat;
@@ -16,6 +17,8 @@ import java.util.*;
 
 
 public class JavaShellRadar {
+    private static final String SCAN_STATUS_FILE = "scan-status.properties";
+    private static final long SCAN_STATUS_GRACE_MS = 15000L;
     public static File agent_work_directory = new File(PathUtils.getCurrentDirectory(), ".javashellradar");
 
     public static void main(String[] args) throws Exception {
@@ -29,6 +32,7 @@ public class JavaShellRadar {
         String payloadSweep = "priority";
         String json = "true";
         String attachTimeoutSec = "300";
+        String scanTimeoutSec = "300";
         boolean incremental = false;
         String attach_jar_path = null;
         String current_jar_path = PathUtils.getCurrentJarPath();
@@ -56,25 +60,19 @@ public class JavaShellRadar {
             }
             File progressFile = new File(runDirectory, "progress.log");
             resetFile(progressFile);
-            final boolean[] progressRunning = new boolean[]{true};
-            Thread progressMonitor = startProgressMonitor(progressFile, progressRunning);
             AnsiLog.info("Try to attach process " + jvm_pid + ", please wait a moment ...");
-
             try{
                 attach(jvm_pid, attach_jar_path, filterClassName);
-            }finally{
-                progressRunning[0] = false;
-                try{
-                    progressMonitor.join(1000L);
-                }catch (InterruptedException ignored){
-                    Thread.currentThread().interrupt();
+                if(!waitForAcceptedStatus(runDirectory, 3000L)){
+                    throw new IllegalStateException("Agent load returned without an accepted scan status: " + runDirectory.getAbsolutePath());
                 }
+            }catch (Throwable attachError){
+                AnsiLog.error("Attach failed for process " + jvm_pid + ": " + attachError.getClass().getName()
+                        + ": " + attachError.getMessage());
+                System.exit(1);
+                return;
             }
-
-            AnsiLog.info("Attach process {} finished .", jvm_pid);
-            AnsiLog.info("Scan output directory    : {}", runDirectory);
-            AnsiLog.info("Markdown result store in : {}", new File(runDirectory, "result.md"));
-            AnsiLog.info("Text result store in     : {}", new File(runDirectory, "result.txt"));
+            AnsiLog.info("Attach process {} accepted; target Attach Listener has been released.", jvm_pid);
             System.exit(0);
         }else{
             try {
@@ -91,6 +89,7 @@ public class JavaShellRadar {
                 options.addOption(null, "json", true, "write result.json, true or false, default true");
                 options.addOption(null, "incremental", false, "mark result status by comparing .javashellradar/cache.json");
                 options.addOption(null, "attach-timeout-sec", true, "attach helper timeout in seconds, default 300, 0 means no timeout");
+                options.addOption(null, "scan-timeout-sec", true, "global scan timeout in seconds, default 300, 0 means no timeout");
 
                 CommandLineParser parser = new DefaultParser();
                 CommandLine cmdLine = parser.parse(options, args);
@@ -126,6 +125,9 @@ public class JavaShellRadar {
                 if(cmdLine.hasOption("attach-timeout-sec")){
                     attachTimeoutSec = cmdLine.getOptionValue("attach-timeout-sec");
                 }
+                if(cmdLine.hasOption("scan-timeout-sec")){
+                    scanTimeoutSec = cmdLine.getOptionValue("scan-timeout-sec");
+                }
                 if(cmdLine.hasOption("incremental")){
                     incremental = true;
                 }
@@ -153,7 +155,7 @@ public class JavaShellRadar {
                 }
             } catch (Throwable e) {
                 AnsiLog.error("Failed to parse options\n" + e.getMessage());
-                System.exit(0);
+                System.exit(1);
             }
 
             // create JavaShellRadar agent work directory
@@ -185,33 +187,70 @@ public class JavaShellRadar {
             opts.add(current_jar_path);
             opts.add(jvm_pid);
             opts.add(attach_jar_path);
-            opts.add(buildAgentArgs(filterClassName, threshold, bytecodeThreshold, bytecodeBatchSize, classBudgetMs, payloadSweep, json, incremental, runDirectory.getAbsolutePath()));
+            long scanTimeoutMs = parseTimeoutMs(scanTimeoutSec, 300L * 1000L);
+            opts.add(buildAgentArgs(filterClassName, threshold, bytecodeThreshold, bytecodeBatchSize, classBudgetMs,
+                    scanTimeoutMs, payloadSweep, json, incremental, runDirectory.getAbsolutePath()));
 
             // real start javashellradar.jar process
-            ProcessUtils.startProcess(pid, opts, parseAttachTimeoutMs(attachTimeoutSec));
+            File progressFile = new File(runDirectory, "progress.log");
+            resetFile(progressFile);
+            final boolean[] progressRunning = new boolean[]{true};
+            Thread progressMonitor = startProgressMonitor(progressFile, progressRunning);
+            ScanOutcome outcome = null;
+            try{
+                ProcessUtils.startProcess(pid, opts, parseTimeoutMs(attachTimeoutSec, 300L * 1000L));
+                outcome = waitForScanCompletion(runDirectory, scanTimeoutMs);
+            }catch (Throwable executionError){
+                outcome = new ScanOutcome("failed", executionError.getMessage(), true);
+            }finally{
+                progressRunning[0] = false;
+                try{
+                    progressMonitor.join(1000L);
+                }catch (InterruptedException ignored){
+                    Thread.currentThread().interrupt();
+                }
+            }
+            if(outcome == null){
+                outcome = new ScanOutcome("failed", "scan ended without a terminal outcome", true);
+            }
+            if(!"completed".equals(outcome.state)){
+                AnsiLog.error("Scan did not complete successfully. state: " + outcome.state + ", message: " + outcome.message);
+                AnsiLog.error("Partial scan output directory: " + runDirectory.getAbsolutePath());
+                System.exit(1);
+            }
+            AnsiLog.info("Scan completed successfully for process {}.", jvm_pid);
+            AnsiLog.info("Scan output directory    : {}", runDirectory);
+            AnsiLog.info("Markdown result store in : {}", new File(runDirectory, "result.md"));
+            AnsiLog.info("Text result store in     : {}", new File(runDirectory, "result.txt"));
         }
         System.exit(0);
     }
 
-    private static long parseAttachTimeoutMs(String attachTimeoutSec) {
+    private static long parseTimeoutMs(String timeoutSec, long defaultValue) {
         try{
-            long seconds = Long.parseLong(attachTimeoutSec);
+            long seconds = Long.parseLong(timeoutSec);
             if(seconds <= 0){
                 return 0L;
             }
+            if(seconds > Long.MAX_VALUE / 1000L){
+                return defaultValue;
+            }
             return seconds * 1000L;
         }catch (Throwable ignored){
-            return 300L * 1000L;
+            return defaultValue;
         }
     }
 
-    private static String buildAgentArgs(String filterClassName, String threshold, String bytecodeThreshold, String bytecodeBatchSize, String classBudgetMs, String payloadSweep, String json, boolean incremental, String outputDir) {
+    private static String buildAgentArgs(String filterClassName, String threshold, String bytecodeThreshold, String bytecodeBatchSize,
+                                         String classBudgetMs, long scanTimeoutMs, String payloadSweep, String json,
+                                         boolean incremental, String outputDir) {
         StringBuilder builder = new StringBuilder();
         builder.append(filterClassName == null ? "[unknown]" : filterClassName);
         builder.append("|threshold=").append(threshold == null ? "30" : threshold);
         builder.append("|bytecodeThreshold=").append(bytecodeThreshold == null ? "10" : bytecodeThreshold);
         builder.append("|bytecodeBatchSize=").append(bytecodeBatchSize == null ? "64" : bytecodeBatchSize);
         builder.append("|classBudgetMs=").append(classBudgetMs == null ? "50" : classBudgetMs);
+        builder.append("|scanTimeoutMs=").append(scanTimeoutMs);
         builder.append("|payloadSweep=").append(payloadSweep == null ? "priority" : payloadSweep);
         builder.append("|json=").append(json == null ? "true" : json);
         builder.append("|incremental=").append(incremental);
@@ -289,6 +328,71 @@ public class JavaShellRadar {
             }
         }
         return "";
+    }
+
+    private static boolean waitForAcceptedStatus(File runDirectory, long timeoutMs) {
+        long started = System.currentTimeMillis();
+        while(timeoutMs <= 0L || System.currentTimeMillis() - started <= timeoutMs){
+            ScanOutcome outcome = readScanOutcome(runDirectory);
+            if(outcome.state.length() > 0){
+                return true;
+            }
+            try{
+                Thread.sleep(100L);
+            }catch (InterruptedException e){
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return false;
+    }
+
+    private static ScanOutcome waitForScanCompletion(File runDirectory, long scanTimeoutMs) {
+        long started = System.currentTimeMillis();
+        long waitLimit = scanTimeoutMs <= 0L ? 0L : scanTimeoutMs + SCAN_STATUS_GRACE_MS;
+        while(true){
+            ScanOutcome outcome = readScanOutcome(runDirectory);
+            if("completed".equals(outcome.state) || "failed".equals(outcome.state)
+                    || "timed_out".equals(outcome.state) || "busy".equals(outcome.state)){
+                return outcome;
+            }
+            if(waitLimit > 0L && System.currentTimeMillis() - started > waitLimit){
+                return new ScanOutcome("timed_out", "scan status did not become terminal within the global timeout and grace period", true);
+            }
+            try{
+                Thread.sleep(200L);
+            }catch (InterruptedException e){
+                Thread.currentThread().interrupt();
+                return new ScanOutcome("failed", "CLI wait interrupted", true);
+            }
+        }
+    }
+
+    private static ScanOutcome readScanOutcome(File runDirectory) {
+        if(runDirectory == null){
+            return new ScanOutcome("", "", false);
+        }
+        File statusFile = new File(runDirectory, SCAN_STATUS_FILE);
+        if(!statusFile.isFile()){
+            return new ScanOutcome("", "", false);
+        }
+        FileInputStream input = null;
+        try{
+            Properties properties = new Properties();
+            input = new FileInputStream(statusFile);
+            properties.load(input);
+            return new ScanOutcome(properties.getProperty("state", ""), properties.getProperty("message", ""),
+                    "true".equalsIgnoreCase(properties.getProperty("partial", "false")));
+        }catch (Throwable ignored){
+            return new ScanOutcome("", "", false);
+        }finally{
+            if(input != null){
+                try{
+                    input.close();
+                }catch (IOException ignored){
+                }
+            }
+        }
     }
 
     private static Thread startProgressMonitor(final File progressFile, final boolean[] running) {
@@ -385,6 +489,18 @@ public class JavaShellRadar {
         }
     }
 
+    private static final class ScanOutcome {
+        private final String state;
+        private final String message;
+        private final boolean partial;
+
+        private ScanOutcome(String state, String message, boolean partial) {
+            this.state = state == null ? "" : state;
+            this.message = message == null ? "" : message;
+            this.partial = partial;
+        }
+    }
+
 
     public static void attach(String jvm_pid, String agent_jar_path, String filterClass) throws Exception{
     VirtualMachine virtualMachine = null;
@@ -413,15 +529,23 @@ public class JavaShellRadar {
         }
         virtualMachine.loadAgent(agent_jar_path, filterClass);
     }catch (Throwable t){
-        if(isNonNumericAttachResponse(t)){
+        File runDirectory = resolveRunDirectory(filterClass);
+        if(isNonNumericAttachResponse(t) && waitForAcceptedStatus(runDirectory, 2000L)){
             AnsiLog.warn("Attach channel returned a non-numeric response after loadAgent. The agent may still have completed; check result.md and progress.log in the scan output directory.");
             AnsiLog.warn("Attach response detail: {}", t.toString());
         }else{
-            t.printStackTrace();
+            if(t instanceof Exception){
+                throw (Exception)t;
+            }
+            throw new Exception("Attach failed: " + t.getClass().getName() + ": " + t.getMessage(), t);
         }
     } finally {
         if (null != virtualMachine) {
-            virtualMachine.detach();
+            try{
+                virtualMachine.detach();
+            }catch (Throwable detachError){
+                AnsiLog.warn("Detach returned an error after loadAgent: {}", detachError.toString());
+            }
         }
     }
 }

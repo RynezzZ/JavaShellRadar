@@ -413,11 +413,6 @@ public class ProcessUtils {
 
             long started = System.currentTimeMillis();
             while(isProcessRunning(proc)){
-                if(targetPid > 0 && !isJavaProcessAlive(targetPid)){
-                    AnsiLog.warn("Target java process " + targetPid + " is not alive, terminate attach process.");
-                    destroyQuietly(proc);
-                    break;
-                }
                 if(attachTimeoutMs > 0 && System.currentTimeMillis() - started > attachTimeoutMs){
                     AnsiLog.warn("Attach process timeout after " + attachTimeoutMs + " ms, terminate attach process. targetPid: " + targetPid);
                     destroyQuietly(proc);
@@ -437,12 +432,14 @@ public class ProcessUtils {
 
             int exitValue = exitValueOf(proc);
             if (exitValue != 0) {
-                AnsiLog.error("attach fail, targetPid: " + targetPid);
-                System.exit(1);
+                throw new IllegalStateException("attach helper failed, targetPid: " + targetPid + ", exitCode: " + exitValue);
             }
         } catch (Throwable e) {
-            AnsiLog.error("attach fail, targetPid: " + targetPid + ", error: " + e.getClass().getName() + ": " + e.getMessage());
-            System.exit(1);
+            if (e instanceof IllegalStateException) {
+                throw (IllegalStateException) e;
+            }
+            throw new IllegalStateException("attach fail, targetPid: " + targetPid + ", error: "
+                    + e.getClass().getName() + ": " + e.getMessage(), e);
         }
     }
 
@@ -470,14 +467,6 @@ public class ProcessUtils {
         try {
             process.destroy();
         } catch (Throwable ignored) {
-        }
-    }
-
-    private static boolean isJavaProcessAlive(long pid) {
-        try {
-            return listProcessByJps(false).containsKey(pid);
-        } catch (Throwable ignored) {
-            return true;
         }
     }
 

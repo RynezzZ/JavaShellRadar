@@ -3,6 +3,9 @@ package com.rynez.javashellradar.agent;
 import com.rynez.javashellradar.agent.common.BytecodeCaptureTransformer;
 import com.rynez.javashellradar.agent.common.Decompiler;
 import com.rynez.javashellradar.agent.common.RuntimeComponentScanner;
+import com.rynez.javashellradar.agent.common.ScanCancelledException;
+import com.rynez.javashellradar.agent.common.ScanControl;
+import com.rynez.javashellradar.agent.common.ScanStatusWriter;
 import com.rynez.javashellradar.agent.common.WebShellProfile;
 import com.rynez.javashellradar.agent.utils.ClassUtils;
 import com.rynez.javashellradar.agent.utils.InstrumentationUtils;
@@ -57,15 +60,29 @@ public class Agent {
     private static final int RUNTIME_COMPONENT_SCORE = 5;
     private static final int RUNTIME_COMPONENT_NO_LOCATION_SCORE = 20;
     private static final int RUNTIME_COMPONENT_STRONG_SCORE = 25;
+    private static final Object SCAN_LOCK = new Object();
+    private static ScanTask activeScan;
     public static File agent_work_directory = null;
 
     public static void agentmain(String agentArgs, Instrumentation instrumentation) {
-        catchThief(agentArgs, instrumentation);
+        AgentOptions options = AgentOptions.parse(agentArgs);
+        File outputDirectory = options.outputDir == null || options.outputDir.length() == 0
+                ? new File(PathUtils.getCurrentDirectory()) : new File(options.outputDir);
+        synchronized (SCAN_LOCK) {
+            if (activeScan != null && activeScan.isRunning()) {
+                ScanStatusWriter.write(outputDirectory, "busy", 0L, System.currentTimeMillis(), false,
+                        "another JavaShellRadar scan is still running");
+                return;
+            }
+            ScanTask task = new ScanTask(options, instrumentation, outputDirectory);
+            activeScan = task;
+            task.accept();
+            task.start();
+        }
     }
 
 
-    private static synchronized void catchThief(String agentArgs, Instrumentation ins){
-        AgentOptions options = AgentOptions.parse(agentArgs);
+    private static void catchThief(AgentOptions options, Instrumentation ins){
         if(options.outputDir != null && options.outputDir.length() > 0){
             PathUtils.setCurrentDirectory(options.outputDir);
             LogUtils.resetOutputFiles();
@@ -81,6 +98,8 @@ public class Agent {
         LogUtils.logit("Bytecode batch size         : " + options.bytecodeBatchSize);
         LogUtils.logit("Class scan budget(ms)       : " + options.classBudgetMs);
         LogUtils.logit("Payload sweep mode          : " + options.payloadSweep);
+        LogUtils.logit("Global scan timeout(ms)     : " + options.scanTimeoutMs);
+        ScanControl.checkpoint();
 
         List<Class<?>> resultClasses = new ArrayList<Class<?>>();
         Map<Class<?>, DetectionResult> detectionResults = new LinkedHashMap<Class<?>, DetectionResult>();
@@ -91,10 +110,12 @@ public class Agent {
         DetectorChain finalChain = buildFinalDetectorChain();
 
         Class<?>[] loadedClasses = ins.getAllLoadedClasses();
+        ScanControl.checkpoint();
         LogUtils.logit("Found All Loaded Classes    : " + loadedClasses.length);
         LogUtils.progress("Loaded classes: " + loadedClasses.length);
         List<String> loadedClassesNames = new ArrayList<String>();
         for(Class<?> cls: loadedClasses){
+            ScanControl.checkpoint();
             loadedClassesNames.add(cls.getName());
         }
 
@@ -122,6 +143,8 @@ public class Agent {
         Map<Class<?>, List<RuntimeComponentScanner.ComponentDescriptor>> runtimeComponentsByClass;
         try {
             runtimeComponentsByClass = RuntimeComponentScanner.scan(loadedClasses);
+        } catch (ScanCancelledException cancelled) {
+            throw cancelled;
         } catch (Throwable runtimeScanError) {
             runtimeComponentsByClass = new LinkedHashMap<Class<?>, List<RuntimeComponentScanner.ComponentDescriptor>>();
             LogUtils.logit("Runtime component scan failed; continue with class and bytecode detection: "
@@ -143,6 +166,7 @@ public class Agent {
             Set<Class<?>> protectedAgentHookTargets = new HashSet<Class<?>>();
             int scanned = 0;
             for(Class<?> clazz: loadedClasses){
+                ScanControl.checkpoint();
                 scanned += 1;
                 if(isInternalAgentClass(clazz)){
                     continue;
@@ -177,6 +201,7 @@ public class Agent {
             LogUtils.progress("Bytecode capture completed, captured classes: " + bytecodeByClass.size());
             int finalized = 0;
             for(Map.Entry<Class<?>, DetectionContext> entry: contexts.entrySet()){
+                ScanControl.checkpoint();
                 finalized += 1;
                 Class<?> clazz = entry.getKey();
                 DetectionContext context = entry.getValue();
@@ -213,6 +238,7 @@ public class Agent {
             }else if(name.contains("*")){
                 Set<Class<?>> findClasses = SearchUtils.searchClass(ins, name, true, null);
                 for(Class<?> clazz: findClasses){
+                    ScanControl.checkpoint();
                     DetectionResult detectionResult = scanClass(ins, clazz, outlookChain, bytecodeChain, agentHookChain, finalChain, transformersByClass, runtimeComponentsByClass, capturedBytecode, inspectProtectedAgentHooks, false, options.classBudgetMs);
                     addResult(clazz, detectionResult, resultClasses, detectionResults);
                 }
@@ -222,18 +248,22 @@ public class Agent {
         }
 
         ScanCache cache = ScanCache.load(new File(agent_work_directory, "cache.json"));
+        ScanControl.checkpoint();
         writeResults(resultClasses, detectionResults, runtimeComponentsByClass, capturedBytecode, cache, options);
         LogUtils.progress("JavaShellRadar scan completed, reported classes: " + resultClasses.size());
     }
 
     private static DetectionResult scanClass(Instrumentation ins, Class<?> clazz, DetectorChain outlookChain, DetectorChain bytecodeChain, DetectorChain agentHookChain, DetectorChain finalChain, Map<Class<?>, List<TransformerDescriptor>> transformersByClass, Map<Class<?>, List<RuntimeComponentScanner.ComponentDescriptor>> runtimeComponentsByClass, Map<Class<?>, byte[]> capturedBytecode, boolean inspectProtectedAgentHooks, boolean defaultScan, long classBudgetMs){
+        ScanControl.checkpoint();
         long started = System.currentTimeMillis();
         DetectionContext context = DetectionContext.fromClass(clazz);
         DetectionResult result = outlookChain.detect(context);
         addTransformerEvidence(result, transformersByClass == null ? null : transformersByClass.get(clazz));
         addRuntimeComponentEvidence(result, runtimeComponentsByClass == null ? null : runtimeComponentsByClass.get(clazz));
         if(shouldBytecodeScan(ins, clazz, result, defaultScan)){
+            ScanControl.checkpoint();
             byte[] bytecode = captureBytecode(ins, clazz);
+            ScanControl.checkpoint();
             context.setBytecode(bytecode);
             if(bytecode != null && bytecode.length > 0){
                 if(capturedBytecode != null){
@@ -345,6 +375,7 @@ public class Agent {
         markdown.append("| 报告阈值 | ").append(options.threshold).append(" |\n");
         markdown.append("| 字节码扫描阈值 | ").append(options.bytecodeThreshold).append(" |\n");
         markdown.append("| 字节码捕获批次 | ").append(options.bytecodeBatchSize).append(" |\n");
+        markdown.append("| 全局扫描超时(ms) | ").append(options.scanTimeoutMs).append(" |\n");
         markdown.append("| Payload sweep | ").append(markdownEscape(options.payloadSweep)).append(" |\n");
         markdown.append("| 增量模式 | ").append(options.incremental).append(" |\n");
         markdown.append("| 可疑类数量 | ").append(resultClasses.size()).append(" |\n\n");
@@ -354,6 +385,7 @@ public class Agent {
         markdown.append("| --- | --- | ---: | --- | --- | --- | --- | --- | --- |\n");
 
         for(ReportItem item: reportItems){
+            ScanControl.checkpoint();
             Class<?> clazz = item.clazz;
             File classFile = item.classFile;
             File sourceFile = item.sourceFile;
@@ -397,6 +429,7 @@ public class Agent {
         markdown.append("## 详情\n\n");
         order = 1;
         for(ReportItem item: reportItems){
+            ScanControl.checkpoint();
             appendMarkdownDetail(markdown, order, item.clazz, item.detectionResult, item.classFile, item.sourceFile, item.status, item.profile, item.runtimeComponents);
             order += 1;
         }
@@ -414,6 +447,7 @@ public class Agent {
     private static List<ReportItem> prepareReportItems(List<Class<?>> resultClasses, Map<Class<?>, DetectionResult> detectionResults, Map<Class<?>, List<RuntimeComponentScanner.ComponentDescriptor>> runtimeComponentsByClass, Map<Class<?>, byte[]> capturedBytecode, ScanCache cache){
         List<ReportItem> items = new ArrayList<ReportItem>();
         for(int i = 0; i < resultClasses.size(); i++){
+            ScanControl.checkpoint();
             Class<?> clazz = resultClasses.get(i);
             writeCapturedArtifacts(clazz, capturedBytecode == null ? null : capturedBytecode.get(clazz));
             File classFile = PathUtils.getStorePath(clazz, true);
@@ -766,10 +800,12 @@ public class Agent {
     }
 
     private static byte[] captureBytecode(Instrumentation ins, Class<?> clazz){
+        ScanControl.checkpoint();
         Set<Class<?>> classes = new HashSet<Class<?>>();
         classes.add(clazz);
         BytecodeCaptureTransformer transformer = new BytecodeCaptureTransformer(classes);
         InstrumentationUtils.retransformClasses(ins, transformer, classes);
+        ScanControl.checkpoint();
         return transformer.getBytecode(clazz);
     }
 
@@ -782,6 +818,7 @@ public class Agent {
         File captureLog = new File(new File(PathUtils.getCurrentDirectory(), "logs"), "bytecodeCapture.log");
         PathUtils.writeTextToFile(captureLog, "JavaShellRadar bytecode capture diagnostic log");
         for(int offset = 0; offset < classes.size(); offset += effectiveBatchSize){
+            ScanControl.checkpoint();
             int end = Math.min(offset + effectiveBatchSize, classes.size());
             Set<Class<?>> batch = new LinkedHashSet<Class<?>>();
             for(int i = offset; i < end; i++){
@@ -800,7 +837,11 @@ public class Agent {
                 }
                 ins.addTransformer(transformer, true);
                 ins.retransformClasses(batch.toArray(new Class[batch.size()]));
+                ScanControl.checkpoint();
             }catch (Throwable e){
+                if(e instanceof ScanCancelledException){
+                    throw (ScanCancelledException)e;
+                }
                 batchFailed = true;
                 LogUtils.logit("batch retransformClasses error, fallback to single class, offset: " + offset + ", size: " + batch.size()
                         + ", error: " + e.getClass().getName() + ": " + e.getMessage());
@@ -813,6 +854,7 @@ public class Agent {
             }
             if(batchFailed){
                 for(Class<?> clazz: batch){
+                    ScanControl.checkpoint();
                     byte[] bytecode = captureBytecode(ins, clazz);
                     if(bytecode != null && bytecode.length > 0){
                         bytecodeByClass.put(clazz, bytecode);
@@ -820,6 +862,7 @@ public class Agent {
                 }
             }else{
                 for(Class<?> clazz: batch){
+                    ScanControl.checkpoint();
                     byte[] bytecode = transformer.getBytecode(clazz);
                     if(bytecode != null && bytecode.length > 0){
                         bytecodeByClass.put(clazz, bytecode);
@@ -1264,6 +1307,7 @@ public class Agent {
         builder.append("  \"threshold\": ").append(options.threshold).append(",\n");
         builder.append("  \"bytecodeThreshold\": ").append(options.bytecodeThreshold).append(",\n");
         builder.append("  \"bytecodeBatchSize\": ").append(options.bytecodeBatchSize).append(",\n");
+        builder.append("  \"scanTimeoutMs\": ").append(options.scanTimeoutMs).append(",\n");
         builder.append("  \"payloadSweep\": \"").append(jsonEscape(options.payloadSweep)).append("\",\n");
         builder.append("  \"incremental\": ").append(options.incremental).append(",\n");
         builder.append("  \"results\": [\n");
@@ -1606,6 +1650,111 @@ public class Agent {
         PathUtils.writeTextToFile(file, builder.toString());
     }
 
+    private static final class ScanTask implements Runnable {
+        private final AgentOptions options;
+        private final Instrumentation instrumentation;
+        private final File outputDirectory;
+        private final long startedAt = System.currentTimeMillis();
+        private Thread worker;
+        private Thread watchdog;
+        private boolean started;
+        private boolean terminal;
+
+        private ScanTask(AgentOptions options, Instrumentation instrumentation, File outputDirectory) {
+            this.options = options;
+            this.instrumentation = instrumentation;
+            this.outputDirectory = outputDirectory;
+        }
+
+        private void accept() {
+            ScanStatusWriter.write(outputDirectory, "accepted", startedAt, 0L, false, "scan accepted");
+        }
+
+        private void start() {
+            worker = new Thread(this, "javashellradar-scan-worker");
+            worker.setDaemon(true);
+            started = true;
+            worker.start();
+        }
+
+        private boolean isRunning() {
+            return started && worker != null && worker.isAlive();
+        }
+
+        public void run() {
+            ScanControl.begin(Thread.currentThread(), options.scanTimeoutMs);
+            ScanStatusWriter.write(outputDirectory, "running", startedAt, 0L, false, "scan running");
+            startWatchdog();
+            try {
+                catchThief(options, instrumentation);
+                ScanControl.checkpoint();
+                finish("completed", false, "scan completed");
+            } catch (ScanCancelledException cancelled) {
+                finish("timed_out", true, cancelled.getMessage());
+            } catch (Throwable error) {
+                try {
+                    LogUtils.logit("Scan failed: " + error.getClass().getName() + ": " + error.getMessage());
+                } catch (Throwable ignored) {
+                }
+                finish("failed", true, error.getClass().getName() + ": " + safeMessage(error));
+            } finally {
+                if (watchdog != null) {
+                    watchdog.interrupt();
+                }
+                ScanControl.end(Thread.currentThread());
+                synchronized (SCAN_LOCK) {
+                    if (activeScan == this) {
+                        activeScan = null;
+                    }
+                }
+            }
+        }
+
+        private void startWatchdog() {
+            if (options.scanTimeoutMs <= 0L) {
+                return;
+            }
+            watchdog = new Thread(new Runnable() {
+                public void run() {
+                    long deadline = startedAt + options.scanTimeoutMs;
+                    while (!Thread.currentThread().isInterrupted()) {
+                        long remaining = deadline - System.currentTimeMillis();
+                        if (remaining <= 0L) {
+                            if (worker != null && worker.isAlive()) {
+                                finish("timed_out", true, "scan deadline exceeded; cancellation requested");
+                                ScanControl.cancel(worker);
+                            }
+                            return;
+                        }
+                        try {
+                            Thread.sleep(Math.min(remaining, 1000L));
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                            return;
+                        }
+                    }
+                }
+            }, "javashellradar-scan-watchdog");
+            watchdog.setDaemon(true);
+            watchdog.start();
+        }
+
+        private synchronized void finish(String state, boolean partial, String message) {
+            if (terminal) {
+                return;
+            }
+            terminal = true;
+            ScanStatusWriter.write(outputDirectory, state, startedAt, System.currentTimeMillis(), partial, message);
+        }
+
+        private static String safeMessage(Throwable error) {
+            if (error == null || error.getMessage() == null) {
+                return "";
+            }
+            return error.getMessage();
+        }
+    }
+
     private static final class ReportItem {
         private final Class<?> clazz;
         private final DetectionResult detectionResult;
@@ -1653,6 +1802,7 @@ public class Agent {
         private int bytecodeThreshold = DEFAULT_BYTECODE_THRESHOLD;
         private int bytecodeBatchSize = BYTECODE_BATCH_SIZE;
         private long classBudgetMs = 50L;
+        private long scanTimeoutMs = 300L * 1000L;
         private String payloadSweep = "priority";
         private boolean writeJson = true;
         private boolean incremental = false;
@@ -1705,6 +1855,15 @@ public class Agent {
                         options.classBudgetMs = Long.parseLong(value);
                     }catch (Throwable ignored){
                         options.classBudgetMs = 50L;
+                    }
+                }else if("scanTimeoutMs".equals(key)){
+                    try{
+                        options.scanTimeoutMs = Long.parseLong(value);
+                        if(options.scanTimeoutMs < 0L){
+                            options.scanTimeoutMs = 300L * 1000L;
+                        }
+                    }catch (Throwable ignored){
+                        options.scanTimeoutMs = 300L * 1000L;
                     }
                 }else if("payloadSweep".equals(key)){
                     if("all".equalsIgnoreCase(value) || "priority".equalsIgnoreCase(value)){

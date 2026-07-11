@@ -53,7 +53,8 @@ Useful options:
 --class-budget-ms <ms>          soft scan budget per class, default 50
 --payload-sweep <priority|all>  payload constant sweep mode, default priority
 --bytecode-batch-size <count>   classes per bytecode capture batch
---attach-timeout-sec <seconds>  attach helper timeout, default 300, 0 disables timeout
+--attach-timeout-sec <seconds>  attach handshake timeout, default 300, 0 disables timeout
+--scan-timeout-sec <seconds>    end-to-end scan timeout, default 300, 0 disables timeout
 --json <true|false>             write result.json, default true
 --incremental                   mark status by comparing the local cache
 ```
@@ -65,6 +66,8 @@ Results are written under:
 ```
 
 Common files include `result.md`, `result.txt`, `result.json`, dumped class files, decompiled Java output, runtime component inventory, and bytecode capture diagnostics.
+
+Each run also writes `scan-status.properties`. The attach entry point only accepts the scan and starts a guarded worker thread, then returns immediately so the target JVM's Attach Listener is not occupied for the duration of the scan. The CLI waits for a terminal `completed`, `failed`, `timed_out`, or `busy` state and returns a non-zero exit code unless the state is `completed`.
 
 ## Detection Notes
 
