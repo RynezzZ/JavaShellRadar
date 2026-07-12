@@ -47,6 +47,15 @@ public class WebShellProfile {
             confidence = "high";
             add(reasons, "protected request-path method was short-circuited by an injected helper");
             add(reasons, "Object.equals(Object[]) gate with Throwable swallowing matches agent shell injection flow");
+        } else if (embeddedJspPayload(className, source, result)) {
+            type = "JSP embedded-payload injector";
+            confidence = "high";
+            add(reasons, "generated JSP contains an embedded Java class payload");
+            add(reasons, "payload bytes are decoded, dynamically defined, and instantiated");
+        } else if (jspLoaderHelper(className, source, result)) {
+            type = "JSP payload-loader helper";
+            confidence = "high";
+            add(reasons, "nested JSP ClassLoader helper exposes defineClass for payload bytes");
         } else if (godzilla(source)) {
             type = "Godzilla-like";
             confidence = "high";
@@ -59,11 +68,22 @@ public class WebShellProfile {
             add(reasons, "AES decrypts request body");
             add(reasons, "session attribute u stores password/key");
             add(reasons, "payload receives request/response/session map");
+        } else if (encryptedJspDynamicLoader(className, source)) {
+            type = "encrypted JSP dynamic-loader webshell";
+            confidence = "high";
+            add(reasons, "generated JSP reads attacker-controlled request bytes");
+            add(reasons, "Base64/AES decoding feeds a dynamically defined class");
+            add(reasons, "the decoded class is instantiated and invoked with the JSP context");
         } else if (suo5v2Loader(source, className)) {
             type = "suo5v2-like embedded proxy loader";
             confidence = has(source, "suo5") ? "high" : "medium";
             add(reasons, "embedded gzip/base64 second stage");
             add(reasons, "static class cache and equals(request,response)");
+        } else if (websocketCommandShell(entry, result)) {
+            type = "WebSocket command-shell";
+            confidence = tag(result, "runtime.component.no-location") ? "high" : "medium";
+            add(reasons, "registered WebSocket endpoint executes an operating-system command");
+            add(reasons, "WebSocket message handling is the command input channel");
         } else if (websocketProxy(source)) {
             type = "WebSocket proxy/tunnel";
             confidence = "high";
@@ -166,6 +186,34 @@ public class WebShellProfile {
                 && !has(s, "Cipher.getInstance(\"AES\")") && !has(s, "md5.substring");
     }
 
+    private static boolean encryptedJspDynamicLoader(String className, String source) {
+        boolean generatedJsp = isGeneratedJsp(className);
+        boolean requestBytes = hasAny(source, "getInputStream().read", "request.getReader()", "getReader().readLine()");
+        boolean encrypted = has(source, "Cipher.getInstance(\"AES") || has(source, "SecretKeySpec");
+        boolean decoded = hasAny(source, "java.util.Base64", "BASE64Decoder", "decodeBuffer");
+        boolean executed = has(source, "newInstance") && has(source, ".equals(");
+        boolean dynamicLoader = has(source, "defineClass") || has(source, "extends ClassLoader")
+                || (has(source, ".g(this.Decrypt(") && has(source, ").newInstance().equals("));
+        return generatedJsp && requestBytes && encrypted && decoded && executed && dynamicLoader;
+    }
+
+    private static boolean embeddedJspPayload(String className, String source, DetectionResult result) {
+        boolean payload = tag(result, "payload") || hasAny(source, "yv66vg", "CAFEBABE");
+        boolean decoded = hasAny(source, "java.util.Base64", "BASE64Decoder", "parseBase64Binary", "base64Decode");
+        boolean executed = has(source, "defineClass") && has(source, "newInstance");
+        return isGeneratedJsp(className) && payload && decoded && executed;
+    }
+
+    private static boolean jspLoaderHelper(String className, String source, DetectionResult result) {
+        return isGeneratedJsp(className) && className.indexOf('$') >= 0
+                && (className.endsWith("$ClassDefiner") || className.endsWith("$U"))
+                && (tag(result, "defineClass") || has(source, "defineClass"));
+    }
+
+    private static boolean isGeneratedJsp(String className) {
+        return className != null && (className.endsWith("_jsp") || className.indexOf("_jsp$") >= 0);
+    }
+
     private static boolean neoreGeorg(String s) {
         return has(s, "namespace") && has(s, "base64Bytes") && has(s, "hello")
                 && has(s, "gzipDecompress") && has(s, "defineClass")
@@ -182,6 +230,11 @@ public class WebShellProfile {
         return has(s, "extends Endpoint") && has(s, "MessageHandler.Whole<ByteBuffer>")
                 && has(s, "AsynchronousSocketChannel")
                 && has(s, "HTTP/1.1 200 Connection Established") && has(s, "sendBinary");
+    }
+
+    private static boolean websocketCommandShell(String entry, DetectionResult result) {
+        return "WebSocket Endpoint".equals(entry) && tag(result, "command")
+                && tag(result, "runtime.component");
     }
 
     private static boolean suo5WebFluxProxy(String s, String className) {

@@ -39,28 +39,124 @@ public class RuntimeComponentScanner {
         ScanControl.checkpoint();
         diagnostics.clear();
         Map<Class<?>, List<ComponentDescriptor>> components = new LinkedHashMap<Class<?>, List<ComponentDescriptor>>();
-        LogUtils.progress("Runtime scan stage started: Tomcat/TongWeb");
-        scanTomcat(loadedClasses, components);
-        ScanControl.checkpoint();
-        LogUtils.progress("Runtime scan stage completed: Tomcat/TongWeb");
-        LogUtils.progress("Runtime scan stage started: Jetty");
-        scanJetty(loadedClasses, components);
-        ScanControl.checkpoint();
-        LogUtils.progress("Runtime scan stage completed: Jetty");
-        LogUtils.progress("Runtime scan stage started: Undertow");
-        scanUndertow(loadedClasses, components);
-        ScanControl.checkpoint();
-        LogUtils.progress("Runtime scan stage completed: Undertow");
-        LogUtils.progress("Runtime scan stage started: Netty/WebFlux");
-        scanNetty(loadedClasses, components);
-        ScanControl.checkpoint();
-        LogUtils.progress("Runtime scan stage completed: Netty/WebFlux");
-        LogUtils.progress("Runtime scan stage started: WebLogic");
-        scanWebLogic(components);
-        ScanControl.checkpoint();
-        LogUtils.progress("Runtime scan stage completed: WebLogic");
+        boolean tomcat = loadedClasses == null || hasLoadedClassPrefix(loadedClasses,
+                "org.apache.catalina.", "org.apache.tomcat.", "com.tongweb.");
+        boolean jetty = loadedClasses == null || hasLoadedClassPrefix(loadedClasses,
+                "org.eclipse.jetty.");
+        boolean undertow = loadedClasses == null || hasLoadedClassPrefix(loadedClasses,
+                "io.undertow.");
+        boolean netty = loadedClasses == null || hasLoadedClassPrefix(loadedClasses,
+                "io.netty.", "reactor.netty.")
+                || hasLoadedClassName(loadedClasses,
+                "org.springframework.web.reactive.DispatcherHandler",
+                "org.springframework.web.server.adapter.WebHttpHandlerBuilder");
+        boolean weblogic = loadedClasses == null || hasLoadedClassPrefix(loadedClasses, "weblogic.");
+        List<String> active = new ArrayList<String>();
+        List<String> skipped = new ArrayList<String>();
+        addStageStatus(active, skipped, "Tomcat/TongWeb", tomcat);
+        addStageStatus(active, skipped, "Jetty", jetty);
+        addStageStatus(active, skipped, "Undertow", undertow);
+        addStageStatus(active, skipped, "Netty/WebFlux", netty);
+        addStageStatus(active, skipped, "WebLogic", weblogic);
+        LogUtils.progress("Runtime scanners: active=" + joinStageNames(active) + "; skipped=" + joinStageNames(skipped));
+        if (tomcat) {
+            LogUtils.progress("Runtime scan stage started: Tomcat/TongWeb");
+            scanTomcat(loadedClasses, components);
+            ScanControl.checkpoint();
+            LogUtils.progress("Runtime scan stage completed: Tomcat/TongWeb");
+        }
+        if (jetty) {
+            LogUtils.progress("Runtime scan stage started: Jetty");
+            scanJetty(loadedClasses, components);
+            ScanControl.checkpoint();
+            LogUtils.progress("Runtime scan stage completed: Jetty");
+        }
+        if (undertow) {
+            LogUtils.progress("Runtime scan stage started: Undertow");
+            scanUndertow(loadedClasses, components);
+            ScanControl.checkpoint();
+            LogUtils.progress("Runtime scan stage completed: Undertow");
+        }
+        if (netty) {
+            LogUtils.progress("Runtime scan stage started: Netty/WebFlux");
+            scanNetty(loadedClasses, components);
+            ScanControl.checkpoint();
+            LogUtils.progress("Runtime scan stage completed: Netty/WebFlux");
+        }
+        if (weblogic) {
+            LogUtils.progress("Runtime scan stage started: WebLogic");
+            scanWebLogic(components);
+            ScanControl.checkpoint();
+            LogUtils.progress("Runtime scan stage completed: WebLogic");
+        }
         diag("runtime.component.class.count=" + components.size());
         return components;
+    }
+
+    private static boolean hasLoadedClassPrefix(Class[] loadedClasses, String... prefixes) {
+        if (loadedClasses == null || prefixes == null) {
+            return false;
+        }
+        for (int i = 0; i < loadedClasses.length; i++) {
+            Class clazz = loadedClasses[i];
+            if (clazz == null) {
+                continue;
+            }
+            String name;
+            try {
+                name = clazz.getName();
+            } catch (Throwable ignored) {
+                continue;
+            }
+            for (int j = 0; j < prefixes.length; j++) {
+                if (name.startsWith(prefixes[j])) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasLoadedClassName(Class[] loadedClasses, String... names) {
+        if (loadedClasses == null || names == null) {
+            return false;
+        }
+        for (int i = 0; i < loadedClasses.length; i++) {
+            Class clazz = loadedClasses[i];
+            if (clazz == null) {
+                continue;
+            }
+            String className;
+            try {
+                className = clazz.getName();
+            } catch (Throwable ignored) {
+                continue;
+            }
+            for (int j = 0; j < names.length; j++) {
+                if (className.equals(names[j])) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static void addStageStatus(List<String> active, List<String> skipped, String name, boolean enabled) {
+        (enabled ? active : skipped).add(name);
+    }
+
+    private static String joinStageNames(List<String> values) {
+        if (values == null || values.isEmpty()) {
+            return "none";
+        }
+        StringBuilder result = new StringBuilder();
+        for (int i = 0; i < values.size(); i++) {
+            if (i > 0) {
+                result.append(',');
+            }
+            result.append(values.get(i));
+        }
+        return result.toString();
     }
 
     public static List<String> diagnostics() {
@@ -399,6 +495,8 @@ public class RuntimeComponentScanner {
                     String container = servletContainerName(context);
                     add(components, filter.getClass(), new ComponentDescriptor(container, "Filter", "filterConfigs/filterMaps",
                             contextName, filterName, findFilterPatterns(context, filterName), "Filter instance is registered in StandardContext"));
+                    addProxyInvocationHandler(components, filter, container, "Filter", "filterConfigs/filterMaps",
+                            contextName, filterName, findFilterPatterns(context, filterName));
                 }
             }
         } catch (Throwable ignored) {
@@ -450,6 +548,8 @@ public class RuntimeComponentScanner {
                     String container = servletContainerName(context);
                     add(components, servletClass, new ComponentDescriptor(container, "Servlet", "children/servletMappings",
                             contextName, servletName, findServletMappings(context, servletName), "Servlet wrapper is registered in StandardContext"));
+                    addProxyInvocationHandler(components, instance, container, "Servlet", "children/servletMappings",
+                            contextName, servletName, findServletMappings(context, servletName));
                 }
                 scanSpringMvcFromServlet(instance, contextName, components);
                 scanSpringWebFluxFromServlet(instance, contextName, components);
@@ -2328,6 +2428,26 @@ public class RuntimeComponentScanner {
             }
         }
         values.add(descriptor);
+    }
+
+    private static void addProxyInvocationHandler(Map<Class<?>, List<ComponentDescriptor>> components, Object instance,
+                                                   String container, String componentType, String registry,
+                                                   String contextName, String name, String mapping) {
+        if (instance == null || !Proxy.isProxyClass(instance.getClass())) {
+            return;
+        }
+        try {
+            InvocationHandler handler = Proxy.getInvocationHandler(instance);
+            if (handler == null) {
+                return;
+            }
+            ComponentDescriptor descriptor = new ComponentDescriptor(container, "Proxy" + componentType, registry,
+                    contextName, handler.getClass().getName(), mapping,
+                    "JDK proxy " + componentType + " invocation handler is registered in the runtime component");
+            descriptor.strong = true;
+            add(components, handler.getClass(), descriptor);
+        } catch (Throwable ignored) {
+        }
     }
 
     private static boolean noCodeSource(Class clazz) {

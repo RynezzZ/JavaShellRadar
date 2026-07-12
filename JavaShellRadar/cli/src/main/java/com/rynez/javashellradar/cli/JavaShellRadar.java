@@ -11,6 +11,7 @@ import java.io.FileOutputStream;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.io.Console;
 import java.text.SimpleDateFormat;
 import java.lang.management.ManagementFactory;
 import java.util.*;
@@ -18,6 +19,7 @@ import java.util.*;
 
 public class JavaShellRadar {
     private static final String SCAN_STATUS_FILE = "scan-status.properties";
+    private static final String DEEP_APPROVAL_FILE = "deep-approval.properties";
     private static final long SCAN_STATUS_GRACE_MS = 15000L;
     public static File agent_work_directory = new File(PathUtils.getCurrentDirectory(), ".javashellradar");
 
@@ -33,20 +35,21 @@ public class JavaShellRadar {
         String json = "true";
         String attachTimeoutSec = "300";
         String scanTimeoutSec = "300";
+        String scanMode = "standard";
+        String deepConfirmThreshold = "512";
+        boolean deepForce = false;
         boolean incremental = false;
         String attach_jar_path = null;
         String current_jar_path = PathUtils.getCurrentJarPath();
 //        AnsiLog.info("current_jarPth: " + current_jar_path);
-        AnsiLog.info("Java version: "+ JavaVersionUtils.javaVersionStr());
-        HashMap<String, String> version_info = ProjectVersionUtils.get_version_info();
-
-        // add "-Xbootclasspath/a" command line start javashellradar.jar
-        AnsiLog.info("args length: "+args.length);
-
         List<String> argsList = Arrays.asList(args);
 
         boolean is_boot_start = argsList.contains("bootstart_flag");
         boolean is_greater_than_jre9 = argsList.contains("greater_than_jdk9_flag");
+        if(!is_boot_start && !is_greater_than_jre9){
+            AnsiLog.info("Java version: "+ JavaVersionUtils.javaVersionStr());
+        }
+        HashMap<String, String> version_info = ProjectVersionUtils.get_version_info();
 
         if(is_boot_start || is_greater_than_jre9 ){
             jvm_pid = args[0];
@@ -90,6 +93,10 @@ public class JavaShellRadar {
                 options.addOption(null, "incremental", false, "mark result status by comparing .javashellradar/cache.json");
                 options.addOption(null, "attach-timeout-sec", true, "attach helper timeout in seconds, default 300, 0 means no timeout");
                 options.addOption(null, "scan-timeout-sec", true, "global scan timeout in seconds, default 300, 0 means no timeout");
+                options.addOption(null, "scan-mode", true, "scan mode: standard or deep, default standard");
+                options.addOption(null, "deep", false, "enable deep scan mode");
+                options.addOption(null, "deep-force", false, "continue deep scan without candidate-count confirmation");
+                options.addOption(null, "deep-confirm-threshold", true, "ask before deep scan captures more classes than this value, default 512, 0 disables confirmation");
 
                 CommandLineParser parser = new DefaultParser();
                 CommandLine cmdLine = parser.parse(options, args);
@@ -127,6 +134,22 @@ public class JavaShellRadar {
                 }
                 if(cmdLine.hasOption("scan-timeout-sec")){
                     scanTimeoutSec = cmdLine.getOptionValue("scan-timeout-sec");
+                }
+                if(cmdLine.hasOption("scan-mode")){
+                    scanMode = cmdLine.getOptionValue("scan-mode");
+                    if(!"standard".equalsIgnoreCase(scanMode) && !"deep".equalsIgnoreCase(scanMode)){
+                        throw new IllegalArgumentException("scan-mode must be standard or deep");
+                    }
+                    scanMode = scanMode.toLowerCase(Locale.ENGLISH);
+                }
+                if(cmdLine.hasOption("deep")){
+                    scanMode = "deep";
+                }
+                if(cmdLine.hasOption("deep-force")){
+                    deepForce = true;
+                }
+                if(cmdLine.hasOption("deep-confirm-threshold")){
+                    deepConfirmThreshold = cmdLine.getOptionValue("deep-confirm-threshold");
                 }
                 if(cmdLine.hasOption("incremental")){
                     incremental = true;
@@ -189,7 +212,8 @@ public class JavaShellRadar {
             opts.add(attach_jar_path);
             long scanTimeoutMs = parseTimeoutMs(scanTimeoutSec, 300L * 1000L);
             opts.add(buildAgentArgs(filterClassName, threshold, bytecodeThreshold, bytecodeBatchSize, classBudgetMs,
-                    scanTimeoutMs, payloadSweep, json, incremental, runDirectory.getAbsolutePath()));
+                    scanTimeoutMs, payloadSweep, json, incremental, runDirectory.getAbsolutePath(), scanMode,
+                    deepForce, deepConfirmThreshold));
 
             // real start javashellradar.jar process
             File progressFile = new File(runDirectory, "progress.log");
@@ -243,7 +267,8 @@ public class JavaShellRadar {
 
     private static String buildAgentArgs(String filterClassName, String threshold, String bytecodeThreshold, String bytecodeBatchSize,
                                          String classBudgetMs, long scanTimeoutMs, String payloadSweep, String json,
-                                         boolean incremental, String outputDir) {
+                                         boolean incremental, String outputDir, String scanMode, boolean deepForce,
+                                         String deepConfirmThreshold) {
         StringBuilder builder = new StringBuilder();
         builder.append(filterClassName == null ? "[unknown]" : filterClassName);
         builder.append("|threshold=").append(threshold == null ? "30" : threshold);
@@ -255,6 +280,9 @@ public class JavaShellRadar {
         builder.append("|json=").append(json == null ? "true" : json);
         builder.append("|incremental=").append(incremental);
         builder.append("|outputDir=").append(outputDir == null ? "" : outputDir);
+        builder.append("|scanMode=").append(scanMode == null ? "standard" : scanMode);
+        builder.append("|deepForce=").append(deepForce);
+        builder.append("|deepConfirmThreshold=").append(deepConfirmThreshold == null ? "512" : deepConfirmThreshold);
         return builder.toString();
     }
 
@@ -350,11 +378,20 @@ public class JavaShellRadar {
     private static ScanOutcome waitForScanCompletion(File runDirectory, long scanTimeoutMs) {
         long started = System.currentTimeMillis();
         long waitLimit = scanTimeoutMs <= 0L ? 0L : scanTimeoutMs + SCAN_STATUS_GRACE_MS;
+        boolean confirmationHandled = false;
         while(true){
             ScanOutcome outcome = readScanOutcome(runDirectory);
             if("completed".equals(outcome.state) || "failed".equals(outcome.state)
-                    || "timed_out".equals(outcome.state) || "busy".equals(outcome.state)){
+                    || "timed_out".equals(outcome.state) || "busy".equals(outcome.state)
+                    || "cancelled".equals(outcome.state)){
                 return outcome;
+            }
+            if("confirmation_required".equals(outcome.state) && !confirmationHandled){
+                confirmationHandled = true;
+                boolean approved = confirmDeepScan(outcome.message);
+                if(!writeDeepApproval(runDirectory, approved)){
+                    return new ScanOutcome("failed", "unable to write deep-scan confirmation", true);
+                }
             }
             if(waitLimit > 0L && System.currentTimeMillis() - started > waitLimit){
                 return new ScanOutcome("timed_out", "scan status did not become terminal within the global timeout and grace period", true);
@@ -364,6 +401,42 @@ public class JavaShellRadar {
             }catch (InterruptedException e){
                 Thread.currentThread().interrupt();
                 return new ScanOutcome("failed", "CLI wait interrupted", true);
+            }
+        }
+    }
+
+    private static boolean confirmDeepScan(String message) {
+        AnsiLog.warn(message == null ? "Deep scan confirmation required." : message);
+        Console console = System.console();
+        if(console == null){
+            AnsiLog.error("Deep scan confirmation requires an interactive console. Re-run with --deep-force or raise --deep-confirm-threshold.");
+            return false;
+        }
+        String answer = console.readLine("Continue deep bytecode capture? [y/N]: ");
+        return answer != null && ("y".equalsIgnoreCase(answer.trim()) || "yes".equalsIgnoreCase(answer.trim()));
+    }
+
+    private static boolean writeDeepApproval(File runDirectory, boolean approved) {
+        if(runDirectory == null){
+            return false;
+        }
+        File file = new File(runDirectory, DEEP_APPROVAL_FILE);
+        FileOutputStream output = null;
+        try{
+            Properties properties = new Properties();
+            properties.setProperty("approved", String.valueOf(approved));
+            output = new FileOutputStream(file, false);
+            properties.store(output, "JavaShellRadar deep scan approval");
+            output.flush();
+            return true;
+        }catch (Throwable ignored){
+            return false;
+        }finally{
+            if(output != null){
+                try{
+                    output.close();
+                }catch (IOException ignored){
+                }
             }
         }
     }

@@ -2,6 +2,9 @@ package com.rynez.javashellradar.agent;
 
 import com.rynez.javashellradar.agent.common.BytecodeCaptureTransformer;
 import com.rynez.javashellradar.agent.common.Decompiler;
+import com.rynez.javashellradar.agent.common.DeepCandidatePlanner;
+import com.rynez.javashellradar.agent.common.DiskClassBytecodeProvider;
+import com.rynez.javashellradar.agent.common.FindingClassification;
 import com.rynez.javashellradar.agent.common.RuntimeComponentScanner;
 import com.rynez.javashellradar.agent.common.ScanCancelledException;
 import com.rynez.javashellradar.agent.common.ScanControl;
@@ -37,6 +40,8 @@ import com.rynez.javashellradar.detector.rules.SuperClassDetector;
 import com.rynez.javashellradar.detector.score.RiskScore;
 
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
 import java.lang.instrument.ClassFileTransformer;
 import java.lang.instrument.Instrumentation;
 import java.lang.reflect.Field;
@@ -51,9 +56,11 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.Properties;
 
 
 public class Agent {
+    private static final String DEEP_APPROVAL_FILE = "deep-approval.properties";
     private static final int BYTECODE_BATCH_SIZE = 64;
     private static final int TRANSFORMER_SCORE = 25;
     private static final int RETRANSFORMABLE_TRANSFORMER_SCORE = 30;
@@ -89,7 +96,8 @@ public class Agent {
         }
         String name = options.className;
         LogUtils.resetProgress();
-        LogUtils.progress("JavaShellRadar scan started, mode: " + scanModeDescription(name));
+        LogUtils.progress("JavaShellRadar scan started, scope: " + scanScopeDescription(name)
+                + ", strategy: " + options.scanMode);
         LogUtils.logit("Agent.jar is success attached");
         LogUtils.logit("Current Agent.jar Directory : " + PathUtils.getCurrentDirectory());
         LogUtils.logit("Prepared Dump class name    : " + name);
@@ -98,6 +106,7 @@ public class Agent {
         LogUtils.logit("Bytecode batch size         : " + options.bytecodeBatchSize);
         LogUtils.logit("Class scan budget(ms)       : " + options.classBudgetMs);
         LogUtils.logit("Payload sweep mode          : " + options.payloadSweep);
+        LogUtils.logit("Scan mode                   : " + options.scanMode);
         LogUtils.logit("Global scan timeout(ms)     : " + options.scanTimeoutMs);
         ScanControl.checkpoint();
 
@@ -165,29 +174,36 @@ public class Agent {
             List<Class<?>> bytecodeTargets = new ArrayList<Class<?>>();
             Set<Class<?>> protectedAgentHookTargets = new HashSet<Class<?>>();
             int scanned = 0;
-            for(Class<?> clazz: loadedClasses){
-                ScanControl.checkpoint();
-                scanned += 1;
-                if(isInternalAgentClass(clazz)){
-                    continue;
+            DiskClassBytecodeProvider annotationBytecodeProvider = new DiskClassBytecodeProvider();
+            try{
+                for(Class<?> clazz: loadedClasses){
+                    ScanControl.checkpoint();
+                    scanned += 1;
+                    if(isInternalAgentClass(clazz)){
+                        continue;
+                    }
+                    DetectionContext context = DetectionContext.fromClass(clazz);
+                    DetectionResult detectionResult = outlookChain.detect(context);
+                    addAnnotationEvidence(context, detectionResult, clazz, runtimeComponentsByClass.get(clazz),
+                            annotationBytecodeProvider);
+                    addTransformerEvidence(detectionResult, transformersByClass.get(clazz));
+                    addRuntimeComponentEvidence(detectionResult, runtimeComponentsByClass.get(clazz));
+                    contexts.put(clazz, context);
+                    detectionResults.put(clazz, detectionResult);
+                    boolean protectedAgentHook = inspectProtectedAgentHooks && AgentHookTargets.isProtectedTarget(clazz);
+                    if(protectedAgentHook){
+                        protectedAgentHookTargets.add(clazz);
+                    }
+                    if(canCaptureBytecode(ins, clazz) && (shouldBytecodeScan(detectionResult, options.bytecodeThreshold)
+                            || options.isPayloadSweepAll() || protectedAgentHook)){
+                        bytecodeTargets.add(clazz);
+                    }
+                    if(shouldPrintProgress(scanned, loadedClasses.length)){
+                        LogUtils.progress("Outlook scan: " + scanned + "/" + loadedClasses.length + ", bytecode candidates: " + bytecodeTargets.size());
+                    }
                 }
-                DetectionContext context = DetectionContext.fromClass(clazz);
-                DetectionResult detectionResult = outlookChain.detect(context);
-                addTransformerEvidence(detectionResult, transformersByClass.get(clazz));
-                addRuntimeComponentEvidence(detectionResult, runtimeComponentsByClass.get(clazz));
-                contexts.put(clazz, context);
-                detectionResults.put(clazz, detectionResult);
-                boolean protectedAgentHook = inspectProtectedAgentHooks && AgentHookTargets.isProtectedTarget(clazz);
-                if(protectedAgentHook){
-                    protectedAgentHookTargets.add(clazz);
-                }
-                if(canCaptureBytecode(ins, clazz) && (shouldBytecodeScan(detectionResult, options.bytecodeThreshold)
-                        || options.isPayloadSweepAll() || protectedAgentHook)){
-                    bytecodeTargets.add(clazz);
-                }
-                if(shouldPrintProgress(scanned, loadedClasses.length)){
-                    LogUtils.progress("Outlook scan: " + scanned + "/" + loadedClasses.length + ", bytecode candidates: " + bytecodeTargets.size());
-                }
+            }finally{
+                annotationBytecodeProvider.close();
             }
 
             LogUtils.logit("Prepared priority bytecode scan classes: " + bytecodeTargets.size());
@@ -195,52 +211,84 @@ public class Agent {
             if(inspectProtectedAgentHooks){
                 LogUtils.progress("Protected agent hook targets: " + protectedAgentHookTargets.size());
             }
+            if(options.isDeep()){
+                long planningStarted = System.currentTimeMillis();
+                DeepCandidatePlanner.Plan plan = DeepCandidatePlanner.plan(loadedClasses, bytecodeTargets,
+                        runtimeComponentsByClass, bytecodeChain);
+                options.deepPlanningElapsedMs = System.currentTimeMillis() - planningStarted;
+                bytecodeTargets = plan.getTargets();
+                options.standardCandidateCount = plan.getStandardCandidates();
+                options.totalCandidateCount = plan.getTotalCandidates();
+                options.additionalCandidateCount = plan.getAdditionalCandidates();
+                options.candidatePlanSummary = plan.summary();
+                LogUtils.logit("Deep candidate plan          : " + plan.summary());
+                LogUtils.progress("Deep candidate plan: " + plan.summary());
+                awaitDeepConfirmation(options, plan);
+            }else{
+                options.standardCandidateCount = bytecodeTargets.size();
+                options.totalCandidateCount = bytecodeTargets.size();
+                options.additionalCandidateCount = 0;
+                options.candidatePlanSummary = "standard=" + bytecodeTargets.size();
+            }
             DetectorChain payloadChain = buildPayloadDetectorChain();
+            long captureStarted = System.currentTimeMillis();
             Map<Class<?>, byte[]> bytecodeByClass = captureBytecodeBatch(ins, bytecodeTargets, options.classBudgetMs, options.bytecodeBatchSize);
+            options.captureElapsedMs = System.currentTimeMillis() - captureStarted;
             capturedBytecode.putAll(bytecodeByClass);
             LogUtils.progress("Bytecode capture completed, captured classes: " + bytecodeByClass.size());
             int finalized = 0;
-            for(Map.Entry<Class<?>, DetectionContext> entry: contexts.entrySet()){
-                ScanControl.checkpoint();
-                finalized += 1;
-                Class<?> clazz = entry.getKey();
-                DetectionContext context = entry.getValue();
-                DetectionResult detectionResult = detectionResults.get(clazz);
-                byte[] bytecode = bytecodeByClass.get(clazz);
-                if(bytecode != null && bytecode.length > 0){
-                    context.setBytecode(bytecode);
-                    detectionResult.setSha256(sha256(bytecode));
-                    if(AgentHookTargets.isProtectedTarget(clazz)){
-                        agentHookChain.detect(context, detectionResult);
+            DiskClassBytecodeProvider diskBytecodeProvider = new DiskClassBytecodeProvider();
+            try{
+                for(Map.Entry<Class<?>, DetectionContext> entry: contexts.entrySet()){
+                    ScanControl.checkpoint();
+                    finalized += 1;
+                    Class<?> clazz = entry.getKey();
+                    DetectionContext context = entry.getValue();
+                    DetectionResult detectionResult = detectionResults.get(clazz);
+                    byte[] bytecode = bytecodeByClass.get(clazz);
+                    if(bytecode != null && bytecode.length > 0){
+                        context.setBytecode(bytecode);
+                        detectionResult.setSha256(sha256(bytecode));
+                        if(runtimeComponentsByClass.containsKey(clazz)){
+                            compareCodeSourceBytecode(context, clazz, bytecode, diskBytecodeProvider);
+                        }
+                        if(AgentHookTargets.isProtectedTarget(clazz)){
+                            agentHookChain.detect(context, detectionResult);
+                        }
+                        if(options.isDeep() || shouldBytecodeScan(detectionResult, options.bytecodeThreshold)){
+                            bytecodeChain.detect(context, detectionResult);
+                        }else if(options.isPayloadSweepAll()){
+                            payloadChain.detect(context, detectionResult);
+                        }
                     }
-                    if(shouldBytecodeScan(detectionResult, options.bytecodeThreshold)){
-                        bytecodeChain.detect(context, detectionResult);
-                    }else if(options.isPayloadSweepAll()){
-                        payloadChain.detect(context, detectionResult);
+                    if(options.isDeep() && runtimeComponentsByClass.containsKey(clazz)){
+                        context.setSuppressTrustedCodeSourceDiscount(!context.isCodeSourceBytecodeMatch());
+                    }
+                    finalChain.detect(context, detectionResult);
+                    if(shouldReport(detectionResult, options.threshold)){
+                        addResult(clazz, detectionResult, runtimeComponentsByClass.get(clazz), resultClasses, detectionResults);
+                    }
+                    if(shouldPrintProgress(finalized, contexts.size())){
+                        LogUtils.progress("Final scoring: " + finalized + "/" + contexts.size() + ", reported: " + resultClasses.size());
                     }
                 }
-                finalChain.detect(context, detectionResult);
-                if(shouldReport(detectionResult, options.threshold)){
-                    addResult(clazz, detectionResult, resultClasses, detectionResults);
-                }
-                if(shouldPrintProgress(finalized, contexts.size())){
-                    LogUtils.progress("Final scoring: " + finalized + "/" + contexts.size() + ", reported: " + resultClasses.size());
-                }
+            }finally{
+                diskBytecodeProvider.close();
             }
         }else{
             LogUtils.progress("Specific class scan mode enabled: " + name);
             if(loadedClassesNames.contains(name)){
                 Class<?> clazz = findLoadedClass(loadedClasses, name);
                 if(clazz != null){
-                    DetectionResult detectionResult = scanClass(ins, clazz, outlookChain, bytecodeChain, agentHookChain, finalChain, transformersByClass, runtimeComponentsByClass, capturedBytecode, inspectProtectedAgentHooks, false, options.classBudgetMs);
-                    addResult(clazz, detectionResult, resultClasses, detectionResults);
+                    DetectionResult detectionResult = scanClass(ins, clazz, outlookChain, bytecodeChain, agentHookChain, finalChain, transformersByClass, runtimeComponentsByClass, capturedBytecode, inspectProtectedAgentHooks, false, options.classBudgetMs, options.isDeep());
+                    addResult(clazz, detectionResult, runtimeComponentsByClass.get(clazz), resultClasses, detectionResults);
                 }
             }else if(name.contains("*")){
                 Set<Class<?>> findClasses = SearchUtils.searchClass(ins, name, true, null);
                 for(Class<?> clazz: findClasses){
                     ScanControl.checkpoint();
-                    DetectionResult detectionResult = scanClass(ins, clazz, outlookChain, bytecodeChain, agentHookChain, finalChain, transformersByClass, runtimeComponentsByClass, capturedBytecode, inspectProtectedAgentHooks, false, options.classBudgetMs);
-                    addResult(clazz, detectionResult, resultClasses, detectionResults);
+                    DetectionResult detectionResult = scanClass(ins, clazz, outlookChain, bytecodeChain, agentHookChain, finalChain, transformersByClass, runtimeComponentsByClass, capturedBytecode, inspectProtectedAgentHooks, false, options.classBudgetMs, options.isDeep());
+                    addResult(clazz, detectionResult, runtimeComponentsByClass.get(clazz), resultClasses, detectionResults);
                 }
             }else{
                 LogUtils.logit("class name [" + name + "] not found in loaded classes");
@@ -253,11 +301,81 @@ public class Agent {
         LogUtils.progress("JavaShellRadar scan completed, reported classes: " + resultClasses.size());
     }
 
-    private static DetectionResult scanClass(Instrumentation ins, Class<?> clazz, DetectorChain outlookChain, DetectorChain bytecodeChain, DetectorChain agentHookChain, DetectorChain finalChain, Map<Class<?>, List<TransformerDescriptor>> transformersByClass, Map<Class<?>, List<RuntimeComponentScanner.ComponentDescriptor>> runtimeComponentsByClass, Map<Class<?>, byte[]> capturedBytecode, boolean inspectProtectedAgentHooks, boolean defaultScan, long classBudgetMs){
+    private static void awaitDeepConfirmation(AgentOptions options, DeepCandidatePlanner.Plan plan){
+        if(options == null || plan == null || options.deepForce || options.deepConfirmThreshold <= 0
+                || plan.getTotalCandidates() <= options.deepConfirmThreshold){
+            return;
+        }
+        ScanTask task;
+        synchronized (SCAN_LOCK){
+            task = activeScan;
+        }
+        String message = "deep scan planned " + plan.getTotalCandidates() + " bytecode captures, threshold "
+                + options.deepConfirmThreshold + "; confirmation required";
+        if(task != null){
+            task.update("confirmation_required", message);
+        }
+        LogUtils.progress(message);
+        File approvalFile = new File(PathUtils.getCurrentDirectory(), DEEP_APPROVAL_FILE);
+        while(true){
+            ScanControl.checkpoint();
+            Properties properties = loadProperties(approvalFile);
+            String approved = properties.getProperty("approved");
+            if(approved != null){
+                if("true".equalsIgnoreCase(approved)){
+                    if(task != null){
+                        task.update("running", "deep scan confirmed by user");
+                    }
+                    LogUtils.progress("Deep scan confirmed; bytecode capture continues");
+                    return;
+                }
+                if(task != null){
+                    task.cancelByUser("deep scan rejected or not approved");
+                }
+                throw new ScanCancelledException("deep scan rejected or not approved");
+            }
+            try{
+                Thread.sleep(200L);
+            }catch (InterruptedException interrupted){
+                Thread.currentThread().interrupt();
+                ScanControl.checkpoint();
+            }
+        }
+    }
+
+    private static Properties loadProperties(File file){
+        Properties properties = new Properties();
+        if(file == null || !file.isFile()){
+            return properties;
+        }
+        FileInputStream input = null;
+        try{
+            input = new FileInputStream(file);
+            properties.load(input);
+        }catch (Throwable ignored){
+        }finally{
+            if(input != null){
+                try{
+                    input.close();
+                }catch (IOException ignored){
+                }
+            }
+        }
+        return properties;
+    }
+
+    private static DetectionResult scanClass(Instrumentation ins, Class<?> clazz, DetectorChain outlookChain, DetectorChain bytecodeChain, DetectorChain agentHookChain, DetectorChain finalChain, Map<Class<?>, List<TransformerDescriptor>> transformersByClass, Map<Class<?>, List<RuntimeComponentScanner.ComponentDescriptor>> runtimeComponentsByClass, Map<Class<?>, byte[]> capturedBytecode, boolean inspectProtectedAgentHooks, boolean defaultScan, long classBudgetMs, boolean deepMode){
         ScanControl.checkpoint();
         long started = System.currentTimeMillis();
         DetectionContext context = DetectionContext.fromClass(clazz);
         DetectionResult result = outlookChain.detect(context);
+        DiskClassBytecodeProvider annotationProvider = new DiskClassBytecodeProvider();
+        try{
+            addAnnotationEvidence(context, result, clazz,
+                    runtimeComponentsByClass == null ? null : runtimeComponentsByClass.get(clazz), annotationProvider);
+        }finally{
+            annotationProvider.close();
+        }
         addTransformerEvidence(result, transformersByClass == null ? null : transformersByClass.get(clazz));
         addRuntimeComponentEvidence(result, runtimeComponentsByClass == null ? null : runtimeComponentsByClass.get(clazz));
         if(shouldBytecodeScan(ins, clazz, result, defaultScan)){
@@ -270,11 +388,22 @@ public class Agent {
                     capturedBytecode.put(clazz, bytecode);
                 }
                 result.setSha256(sha256(bytecode));
+                if(runtimeComponentsByClass != null && runtimeComponentsByClass.containsKey(clazz)){
+                    DiskClassBytecodeProvider provider = new DiskClassBytecodeProvider();
+                    try{
+                        compareCodeSourceBytecode(context, clazz, bytecode, provider);
+                    }finally{
+                        provider.close();
+                    }
+                }
                 if(AgentHookTargets.isProtectedTarget(clazz)){
                     agentHookChain.detect(context, result);
                 }
                 bytecodeChain.detect(context, result);
             }
+        }
+        if(deepMode && runtimeComponentsByClass != null && runtimeComponentsByClass.containsKey(clazz)){
+            context.setSuppressTrustedCodeSourceDiscount(!context.isCodeSourceBytecodeMatch());
         }
         if(finalChain != null){
             finalChain.detect(context, result);
@@ -284,6 +413,44 @@ public class Agent {
             LogUtils.logit("class scan over budget, name: " + safeClassName(clazz) + ", elapsed(ms): " + elapsed + ", budget(ms): " + classBudgetMs);
         }
         return result;
+    }
+
+    private static void compareCodeSourceBytecode(DetectionContext context, Class<?> clazz, byte[] captured,
+                                                   DiskClassBytecodeProvider provider){
+        if(context == null || clazz == null || captured == null || captured.length == 0 || provider == null){
+            return;
+        }
+        DiskClassBytecodeProvider.Result disk = provider.read(clazz);
+        if(!disk.isFound()){
+            return;
+        }
+        context.setCodeSourceBytecodeCompared(true);
+        context.setCodeSourceBytecodeMatch(DiskClassBytecodeProvider.equivalent(captured, disk.getBytecode()));
+    }
+
+    private static void addAnnotationEvidence(DetectionContext context, DetectionResult result, Class<?> clazz,
+                                              List<RuntimeComponentScanner.ComponentDescriptor> runtimeComponents,
+                                              DiskClassBytecodeProvider provider){
+        if(context == null || result == null || clazz == null || provider == null){
+            return;
+        }
+        AnnotationDetector detector = new AnnotationDetector();
+        DiskClassBytecodeProvider.Result disk = provider.read(clazz);
+        if(disk.isFound()){
+            byte[] previous = context.getBytecode();
+            try{
+                context.setBytecode(disk.getBytecode());
+                detector.detect(context, result);
+            }finally{
+                context.setBytecode(previous);
+            }
+            if(result.getTags().contains("annotation")){
+                return;
+            }
+        }
+        if(result.getScore() > 0 || (runtimeComponents != null && !runtimeComponents.isEmpty())){
+            detector.detect(context, result);
+        }
     }
 
     private static void addTransformerEvidence(DetectionResult result, List<TransformerDescriptor> descriptors){
@@ -346,10 +513,21 @@ public class Agent {
         }
     }
 
-    private static void addResult(Class<?> clazz, DetectionResult detectionResult, List<Class<?>> resultClasses, Map<Class<?>, DetectionResult> detectionResults){
+    private static void addResult(Class<?> clazz, DetectionResult detectionResult,
+                                  List<RuntimeComponentScanner.ComponentDescriptor> runtimeComponents,
+                                  List<Class<?>> resultClasses, Map<Class<?>, DetectionResult> detectionResults){
         LogUtils.logit("[!] find suspicious class: [" + safeClassName(clazz) + "]  class hashcode: [" + Integer.toHexString(clazz.hashCode()) + "]  ClassLoader: [" + safeClassLoaderName(clazz) + "]  ClassLoader hashcode: [" + safeClassLoaderHash(clazz) + "]\n\n");
-        String prefix = detectionResult.getScore() >= RiskScore.HIGH ? "FOUND" : "REPORTED";
-        LogUtils.progress(prefix + " " + detectionResult.getRiskLevel() + " score=" + detectionResult.getScore() + " class=" + safeClassName(clazz));
+        FindingClassification classification = FindingClassification.classify(detectionResult, runtimeComponents);
+        if(classification.isPrimaryFinding()){
+            String prefix = detectionResult.getScore() >= RiskScore.HIGH ? "FOUND" : "REPORTED";
+            LogUtils.progress(prefix + " " + detectionResult.getRiskLevel() + " behaviorScore="
+                    + detectionResult.getScore() + " memoryConfidence=" + classification.getMemoryConfidence()
+                    + " category=" + classification.getCategory() + " class=" + safeClassName(clazz));
+        }else{
+            LogUtils.progress("APP_RISK behaviorScore=" + detectionResult.getScore() + " memoryScore="
+                    + classification.getMemoryScore() + " category=" + classification.getCategory()
+                    + " class=" + safeClassName(clazz));
+        }
         resultClasses.add(clazz);
         detectionResults.put(clazz, detectionResult);
     }
@@ -357,16 +535,22 @@ public class Agent {
     private static void writeResults(List<Class<?>> resultClasses, Map<Class<?>, DetectionResult> detectionResults, Map<Class<?>, List<RuntimeComponentScanner.ComponentDescriptor>> runtimeComponentsByClass, Map<Class<?>, byte[]> capturedBytecode, ScanCache cache, AgentOptions options){
         List<ReportItem> reportItems = prepareReportItems(resultClasses, detectionResults, runtimeComponentsByClass, capturedBytecode, cache);
         sortReportItems(reportItems);
+        prepareReportGrouping(reportItems);
         int order = 1;
 
         String results = "All Suspicious Class    : " + reportItems.size() + "\n\n";
-        String highLevel = "============================================================\nhigh risk level Class   : \n";
-        String normalLevel = "============================================================\nnormal risk level Class : \n";
+        String primaryLevel = "============================================================\nmemory threats and active runtime hooks : \n";
+        String applicationLevel = "============================================================\ndisk-backed application risks : \n";
         StringBuilder markdown = new StringBuilder();
+        StringBuilder primaryIndex = new StringBuilder();
+        StringBuilder applicationIndex = new StringBuilder();
         List<String> jsonItems = new ArrayList<String>();
         Set<String> currentSha256 = new LinkedHashSet<String>();
         int highCount = 0;
         int criticalCount = 0;
+        int primaryCount = 0;
+        int applicationRiskCount = 0;
+        int indexedFindingCount = 0;
 
         markdown.append("# JavaShellRadar 扫描结果\n\n");
         markdown.append("## 扫描摘要\n\n");
@@ -376,13 +560,15 @@ public class Agent {
         markdown.append("| 字节码扫描阈值 | ").append(options.bytecodeThreshold).append(" |\n");
         markdown.append("| 字节码捕获批次 | ").append(options.bytecodeBatchSize).append(" |\n");
         markdown.append("| 全局扫描超时(ms) | ").append(options.scanTimeoutMs).append(" |\n");
+        markdown.append("| 扫描模式 | ").append(markdownEscape(options.scanMode)).append(" |\n");
+        markdown.append("| Standard 候选数 | ").append(options.standardCandidateCount).append(" |\n");
+        markdown.append("| 最终字节码候选数 | ").append(options.totalCandidateCount).append(" |\n");
+        markdown.append("| Deep 新增候选数 | ").append(options.additionalCandidateCount).append(" |\n");
+        markdown.append("| Deep 候选规划耗时(ms) | ").append(options.deepPlanningElapsedMs).append(" |\n");
+        markdown.append("| 字节码捕获耗时(ms) | ").append(options.captureElapsedMs).append(" |\n");
         markdown.append("| Payload sweep | ").append(markdownEscape(options.payloadSweep)).append(" |\n");
         markdown.append("| 增量模式 | ").append(options.incremental).append(" |\n");
         markdown.append("| 可疑类数量 | ").append(resultClasses.size()).append(" |\n\n");
-
-        markdown.append("## 结果索引\n\n");
-        markdown.append("| 序号 | 等级 | 分数 | 状态 | 可能类型 | 置信度 | Runtime 注册 | 类名 | CodeSource |\n");
-        markdown.append("| --- | --- | ---: | --- | --- | --- | --- | --- | --- |\n");
 
         for(ReportItem item: reportItems){
             ScanControl.checkpoint();
@@ -402,6 +588,7 @@ public class Agent {
                 currentSha256.add(detectionResult.getSha256());
             }
             WebShellProfile profile = item.profile;
+            FindingClassification classification = item.classification;
             List<RuntimeComponentScanner.ComponentDescriptor> runtimeComponents = item.runtimeComponents;
             String tmp = "";
             try{
@@ -409,33 +596,56 @@ public class Agent {
             }catch (Throwable e){
                 tmp = String.format("order       : %d\nname        : %s\nrisk level  : %s\nscore       : %d\nlevel       : %s\ntype        : %s (%s)\nprofile     : entry=%s; loader=%s; crypto=%s; protocol=%s; context=%s\ntypeReasons : %s\nsha256      : %s\nstatus      : %s\nclassFile   : %s\nsourceFile  : %s\ncodeSource  : %s\nhashcode    : %s\nclassloader : %s\nsuperClass  : [unknown]\ninterfaces  : [unknown]\nruntime     : %s\nevidence    : %s\n\n", order, safeClassName(clazz), level, detectionResult.getScore(), detectionResult.getRiskLevel(), safe(profile.getPossibleType()), safe(profile.getConfidence()), safe(profile.getEntry()), safe(profile.getLoader()), safe(profile.getCrypto()), safe(profile.getProtocol()), safe(profile.getContext()), safe(profile.reasonText()), safe(detectionResult.getSha256()), status, classFile.getAbsolutePath(), sourceFile.getAbsolutePath(), safe(detectionResult.getLocation()), Integer.toHexString(clazz.hashCode()), safeClassLoaderName(clazz), formatRuntimeComponents(runtimeComponents), formatEvidence(detectionResult));
             }
-            if(level.equals("high")){
-                highLevel += tmp;
+            tmp = "category    : " + classification.getCategory()
+                    + "\nfinding conf: " + classification.getFindingConfidence()
+                    + "\nmemory conf : " + classification.getMemoryConfidence()
+                    + "\nmemory score: " + classification.getMemoryScore() + "\n" + tmp;
+            if(classification.isPrimaryFinding()){
+                primaryLevel += tmp;
+                primaryCount += 1;
+                if(item.indexVisible){
+                    appendMarkdownIndex(primaryIndex, order, clazz, detectionResult, status, profile,
+                            runtimeComponents, classification, reportIndexSummary(item));
+                    indexedFindingCount += 1;
+                }
             }else{
-                normalLevel += tmp;
+                applicationLevel += tmp;
+                applicationRiskCount += 1;
+                if(item.indexVisible){
+                    appendMarkdownIndex(applicationIndex, order, clazz, detectionResult, status, profile,
+                            runtimeComponents, classification, reportIndexSummary(item));
+                    indexedFindingCount += 1;
+                }
             }
-            appendMarkdownIndex(markdown, order, clazz, detectionResult, status, profile, runtimeComponents);
-            jsonItems.add(toJsonItem(order, clazz, detectionResult, classFile, sourceFile, status, profile, runtimeComponents));
+            jsonItems.add(toJsonItem(order, clazz, detectionResult, classFile, sourceFile, status, profile,
+                    runtimeComponents, classification));
             order += 1;
         }
+
+        appendMarkdownIndexSection(markdown, "内存威胁与活动运行时入口", primaryIndex);
+        appendMarkdownIndexSection(markdown, "磁盘一致的应用风险与注入器", applicationIndex);
 
         markdown.append("\n");
         markdown.append("## 风险统计\n\n");
         markdown.append("| 项目 | 数量 |\n");
         markdown.append("| --- | ---: |\n");
         markdown.append("| HIGH 及以上 | ").append(highCount).append(" |\n");
-        markdown.append("| CRITICAL | ").append(criticalCount).append(" |\n\n");
+        markdown.append("| CRITICAL | ").append(criticalCount).append(" |\n");
+        markdown.append("| 主报告发现 | ").append(primaryCount).append(" |\n");
+        markdown.append("| 磁盘一致应用风险 | ").append(applicationRiskCount).append(" |\n");
+        markdown.append("| 聚合后索引发现 | ").append(indexedFindingCount).append(" |\n\n");
 
         markdown.append("## 详情\n\n");
         order = 1;
         for(ReportItem item: reportItems){
             ScanControl.checkpoint();
-            appendMarkdownDetail(markdown, order, item.clazz, item.detectionResult, item.classFile, item.sourceFile, item.status, item.profile, item.runtimeComponents);
+            appendMarkdownDetail(markdown, order, item.clazz, item.detectionResult, item.classFile,
+                    item.sourceFile, item.status, item.profile, item.runtimeComponents, item.classification);
             order += 1;
         }
 
-        LogUtils.logit(results + highLevel + normalLevel);
-        LogUtils.result(results + highLevel + normalLevel);
+        LogUtils.logit(results + primaryLevel + applicationLevel);
+        LogUtils.result(results + primaryLevel + applicationLevel);
         LogUtils.markdownResult(markdown.toString());
         if(options.writeJson){
             PathUtils.writeTextToFile(new File(agent_work_directory, "result.json"), toJson(options, jsonItems));
@@ -459,7 +669,9 @@ public class Agent {
             String status = cache == null ? "unknown" : cache.statusOf(detectionResult.getSha256());
             WebShellProfile profile = WebShellProfile.analyze(clazz, detectionResult, sourceFile);
             List<RuntimeComponentScanner.ComponentDescriptor> runtimeComponents = runtimeComponentsByClass == null ? null : runtimeComponentsByClass.get(clazz);
-            items.add(new ReportItem(clazz, detectionResult, classFile, sourceFile, status, profile, runtimeComponents, i));
+            FindingClassification classification = FindingClassification.classify(detectionResult, runtimeComponents, profile);
+            items.add(new ReportItem(clazz, detectionResult, classFile, sourceFile, status, profile,
+                    runtimeComponents, classification, i));
         }
         return items;
     }
@@ -467,7 +679,9 @@ public class Agent {
     private static void sortReportItems(List<ReportItem> items){
         Collections.sort(items, new Comparator<ReportItem>() {
             public int compare(ReportItem left, ReportItem right) {
-                int value = compareDesc(noCodeSourceRank(left), noCodeSourceRank(right));
+                int value = compareDesc(classificationRank(left), classificationRank(right));
+                if(value != 0) return value;
+                value = compareDesc(noCodeSourceRank(left), noCodeSourceRank(right));
                 if(value != 0) return value;
                 value = compareDesc(entryRank(left), entryRank(right));
                 if(value != 0) return value;
@@ -486,6 +700,118 @@ public class Agent {
         });
     }
 
+    private static void prepareReportGrouping(List<ReportItem> items){
+        Map<String, ReportItem> parentsByLoader = new LinkedHashMap<String, ReportItem>();
+        for(ReportItem item: items){
+            if(!isJspLoaderHelper(item)){
+                parentsByLoader.put(safeClassName(item.clazz) + "|" + safeClassLoaderHash(item.clazz), item);
+            }
+        }
+
+        Map<String, ReportItem> leaders = new LinkedHashMap<String, ReportItem>();
+        for(ReportItem item: items){
+            if(isJspLoaderHelper(item)){
+                String className = safeClassName(item.clazz);
+                String parentName = className.substring(0, className.indexOf('$'));
+                ReportItem parent = parentsByLoader.get(parentName + "|" + safeClassLoaderHash(item.clazz));
+                item.indexVisible = false;
+                item.relatedTo = parentName;
+                if(parent != null){
+                    parent.relatedHelperCount += 1;
+                    item.groupLeader = parent;
+                }
+                continue;
+            }
+            String sha256 = safe(item.detectionResult == null ? "" : item.detectionResult.getSha256());
+            String key = safeClassName(item.clazz) + "|" + (sha256.length() > 0 ? sha256 : safeClassLoaderHash(item.clazz));
+            item.reportGroupKey = key;
+            ReportItem leader = leaders.get(key);
+            if(leader == null){
+                leaders.put(key, item);
+                item.groupLeader = item;
+                item.groupedItems.add(item);
+            }else{
+                item.indexVisible = false;
+                item.relatedTo = safeClassName(leader.clazz);
+                item.groupLeader = leader;
+                leader.groupedItems.add(item);
+            }
+        }
+        for(ReportItem leader: leaders.values()){
+            leader.groupSize = leader.groupedItems.size();
+            for(ReportItem member: leader.groupedItems){
+                member.groupSize = leader.groupSize;
+                member.reportGroupKey = leader.reportGroupKey;
+            }
+        }
+    }
+
+    private static boolean isJspLoaderHelper(ReportItem item){
+        if(item == null || item.profile == null){
+            return false;
+        }
+        return "JSP payload-loader helper".equals(item.profile.getPossibleType());
+    }
+
+    private static String reportIndexSummary(ReportItem item){
+        if(item == null){
+            return "";
+        }
+        List<String> values = new ArrayList<String>();
+        if(item.groupSize > 1){
+            values.add(item.groupSize + " loaded instances");
+        }
+        Set<String> contexts = new LinkedHashSet<String>();
+        Set<String> runtime = new LinkedHashSet<String>();
+        for(ReportItem member: item.groupedItems){
+            String summary = summarizeRuntimeComponents(member.runtimeComponents);
+            if(summary.length() > 0){
+                runtime.add(summary);
+            }
+            collectRuntimeContexts(member.runtimeComponents, contexts);
+        }
+        if(contexts.size() > 1){
+            values.add("contexts: " + joinValues(contexts, ", "));
+        }
+        if(runtime.size() > 1){
+            values.add("runtime: " + joinValues(runtime, "; "));
+        }
+        if(item.relatedHelperCount > 0){
+            values.add(item.relatedHelperCount + " related loader helper(s)");
+        }
+        return joinValues(values, "; ");
+    }
+
+    private static void collectRuntimeContexts(List<RuntimeComponentScanner.ComponentDescriptor> components,
+                                               Set<String> contexts){
+        if(components == null || contexts == null){
+            return;
+        }
+        for(RuntimeComponentScanner.ComponentDescriptor descriptor: components){
+            if(descriptor == null){
+                continue;
+            }
+            String context = safe(descriptor.getContext());
+            if(context.length() > 0){
+                contexts.add(context);
+            }
+        }
+    }
+
+    private static String joinValues(Iterable<String> values, String separator){
+        StringBuilder builder = new StringBuilder();
+        for(String value: values){
+            if(value == null || value.length() == 0){
+                continue;
+            }
+            if(builder.length() > 0){
+                builder.append(separator);
+            }
+            builder.append(value);
+        }
+        return builder.toString();
+    }
+
     private static int compareDesc(int left, int right){
         if(left == right) return 0;
         return left > right ? -1 : 1;
@@ -498,6 +824,13 @@ public class Agent {
 
     private static int scoreOf(ReportItem item){
         return item == null || item.detectionResult == null ? 0 : item.detectionResult.getScore();
+    }
+
+    private static int classificationRank(ReportItem item){
+        if(item == null || item.classification == null){
+            return 0;
+        }
+        return item.classification.isPrimaryFinding() ? 2 : 1;
     }
 
     private static int noCodeSourceRank(ReportItem item){
@@ -706,13 +1039,13 @@ public class Agent {
                 .addDetector(new ClassNameDetector())
                 .addDetector(new LocationDetector())
                 .addDetector(new ClassLoaderDetector())
-                .addDetector(new AnnotationDetector())
                 .addDetector(new InterfaceDetector())
                 .addDetector(new SuperClassDetector());
     }
 
     private static DetectorChain buildBytecodeDetectorChain(){
         return new DetectorChain()
+                .addDetector(new AnnotationDetector())
                 .addDetector(new PayloadConstantDetector())
                 .addDetector(new InvokeRuleDetector())
                 .addDetector(new FieldAccessDetector())
@@ -1006,9 +1339,9 @@ public class Agent {
         }
     }
 
-    private static String scanModeDescription(String className){
+    private static String scanScopeDescription(String className){
         if(className == null || className.length() == 0 || "[unknown]".equals(className)){
-            return "full scan";
+            return "full";
         }
         return "class filter: " + className;
     }
@@ -1080,15 +1413,36 @@ public class Agent {
         return builder.toString();
     }
 
-    private static void appendMarkdownIndex(StringBuilder markdown, int order, Class<?> clazz, DetectionResult detectionResult, String status, WebShellProfile profile, List<RuntimeComponentScanner.ComponentDescriptor> runtimeComponents){
+    private static void appendMarkdownIndexSection(StringBuilder markdown, String title, StringBuilder rows){
+        markdown.append("## ").append(markdownEscape(title)).append("\n\n");
+        markdown.append("| 序号 | 分类 | 行为等级 | 行为分 | 内存分 | 内存置信度 | 画像类型 | 画像置信度 | Runtime 注册 | 类名 | CodeSource | 聚合信息 |\n");
+        markdown.append("| --- | --- | --- | ---: | ---: | --- | --- | --- | --- | --- | --- | --- |\n");
+        if(rows == null || rows.length() == 0){
+            markdown.append("|  |  |  | 0 | 0 |  |  |  |  |  |  |  |\n");
+        }else{
+            markdown.append(rows);
+        }
+        markdown.append("\n");
+    }
+
+    private static void appendMarkdownIndex(StringBuilder markdown, int order, Class<?> clazz,
+                                            DetectionResult detectionResult, String status,
+                                            WebShellProfile profile,
+                                            List<RuntimeComponentScanner.ComponentDescriptor> runtimeComponents,
+                                            FindingClassification classification,
+                                            String groupingSummary){
         markdown.append("| ")
                 .append(order)
+                .append(" | ")
+                .append(markdownEscape(classification.getCategory()))
                 .append(" | ")
                 .append(detectionResult.getRiskLevel())
                 .append(" | ")
                 .append(detectionResult.getScore())
                 .append(" | ")
-                .append(markdownEscape(status))
+                .append(classification.getMemoryScore())
+                .append(" | ")
+                .append(markdownEscape(classification.getMemoryConfidence()))
                 .append(" | ")
                 .append(markdownEscape(profile.getPossibleType()))
                 .append(" | ")
@@ -1099,10 +1453,16 @@ public class Agent {
                 .append(markdownEscape(safeClassName(clazz)))
                 .append("` | ")
                 .append(markdownEscape(safe(detectionResult.getLocation())))
+                .append(" | ")
+                .append(markdownEscape(safe(groupingSummary)))
                 .append(" |\n");
     }
 
-    private static void appendMarkdownDetail(StringBuilder markdown, int order, Class<?> clazz, DetectionResult detectionResult, File classFile, File sourceFile, String status, WebShellProfile profile, List<RuntimeComponentScanner.ComponentDescriptor> runtimeComponents){
+    private static void appendMarkdownDetail(StringBuilder markdown, int order, Class<?> clazz,
+                                             DetectionResult detectionResult, File classFile, File sourceFile,
+                                             String status, WebShellProfile profile,
+                                             List<RuntimeComponentScanner.ComponentDescriptor> runtimeComponents,
+                                             FindingClassification classification){
         markdown.append("### ")
                 .append(order)
                 .append(". `")
@@ -1111,7 +1471,11 @@ public class Agent {
         markdown.append("| 项目 | 值 |\n");
         markdown.append("| --- | --- |\n");
         markdown.append("| 风险等级 | ").append(detectionResult.getRiskLevel()).append(" |\n");
-        markdown.append("| 分数 | ").append(detectionResult.getScore()).append(" |\n");
+        markdown.append("| 行为分 | ").append(detectionResult.getScore()).append(" |\n");
+        markdown.append("| 发现分类 | ").append(markdownEscape(classification.getCategory())).append(" |\n");
+        markdown.append("| 发现置信度 | ").append(markdownEscape(classification.getFindingConfidence())).append(" |\n");
+        markdown.append("| 内存分 | ").append(classification.getMemoryScore()).append(" |\n");
+        markdown.append("| 内存异常置信度 | ").append(markdownEscape(classification.getMemoryConfidence())).append(" |\n");
         markdown.append("| 状态 | ").append(markdownEscape(status)).append(" |\n");
         markdown.append("| SHA-256 | `").append(markdownEscape(safe(detectionResult.getSha256()))).append("` |\n");
         markdown.append("| Class 文件 | `").append(markdownEscape(classFile.getAbsolutePath())).append("` |\n");
@@ -1130,7 +1494,7 @@ public class Agent {
         markdown.append("| 项目 | 值 |\n");
         markdown.append("| --- | --- |\n");
         markdown.append("| 可能类型 | ").append(markdownEscape(profile.getPossibleType())).append(" |\n");
-        markdown.append("| 置信度 | ").append(markdownEscape(profile.getConfidence())).append(" |\n");
+        markdown.append("| 画像置信度 | ").append(markdownEscape(profile.getConfidence())).append(" |\n");
         markdown.append("| 入口 | ").append(markdownEscape(profile.getEntry())).append(" |\n");
         markdown.append("| Loader | ").append(markdownEscape(profile.getLoader())).append(" |\n");
         markdown.append("| Crypto | ").append(markdownEscape(profile.getCrypto())).append(" |\n");
@@ -1308,6 +1672,13 @@ public class Agent {
         builder.append("  \"bytecodeThreshold\": ").append(options.bytecodeThreshold).append(",\n");
         builder.append("  \"bytecodeBatchSize\": ").append(options.bytecodeBatchSize).append(",\n");
         builder.append("  \"scanTimeoutMs\": ").append(options.scanTimeoutMs).append(",\n");
+        builder.append("  \"scanMode\": \"").append(jsonEscape(options.scanMode)).append("\",\n");
+        builder.append("  \"standardCandidateCount\": ").append(options.standardCandidateCount).append(",\n");
+        builder.append("  \"totalCandidateCount\": ").append(options.totalCandidateCount).append(",\n");
+        builder.append("  \"additionalCandidateCount\": ").append(options.additionalCandidateCount).append(",\n");
+        builder.append("  \"deepPlanningElapsedMs\": ").append(options.deepPlanningElapsedMs).append(",\n");
+        builder.append("  \"captureElapsedMs\": ").append(options.captureElapsedMs).append(",\n");
+        builder.append("  \"candidatePlan\": \"").append(jsonEscape(options.candidatePlanSummary)).append("\",\n");
         builder.append("  \"payloadSweep\": \"").append(jsonEscape(options.payloadSweep)).append("\",\n");
         builder.append("  \"incremental\": ").append(options.incremental).append(",\n");
         builder.append("  \"results\": [\n");
@@ -1322,7 +1693,11 @@ public class Agent {
         return builder.toString();
     }
 
-    private static String toJsonItem(int order, Class<?> clazz, DetectionResult detectionResult, File classFile, File sourceFile, String status, WebShellProfile profile, List<RuntimeComponentScanner.ComponentDescriptor> runtimeComponents){
+    private static String toJsonItem(int order, Class<?> clazz, DetectionResult detectionResult,
+                                     File classFile, File sourceFile, String status,
+                                     WebShellProfile profile,
+                                     List<RuntimeComponentScanner.ComponentDescriptor> runtimeComponents,
+                                     FindingClassification classification){
         StringBuilder builder = new StringBuilder();
         builder.append("    {\n");
         builder.append("      \"order\": ").append(order).append(",\n");
@@ -1338,10 +1713,16 @@ public class Agent {
         builder.append("      \"sha256\": \"").append(jsonEscape(safe(detectionResult.getSha256()))).append("\",\n");
         builder.append("      \"score\": ").append(detectionResult.getScore()).append(",\n");
         builder.append("      \"level\": \"").append(detectionResult.getRiskLevel()).append("\",\n");
+        builder.append("      \"category\": \"").append(jsonEscape(classification.getCategory())).append("\",\n");
+        builder.append("      \"findingConfidence\": \"").append(jsonEscape(classification.getFindingConfidence())).append("\",\n");
+        builder.append("      \"memoryScore\": ").append(classification.getMemoryScore()).append(",\n");
+        builder.append("      \"memoryConfidence\": \"").append(jsonEscape(classification.getMemoryConfidence())).append("\",\n");
+        builder.append("      \"primaryFinding\": ").append(classification.isPrimaryFinding()).append(",\n");
         builder.append("      \"status\": \"").append(status).append("\",\n");
         builder.append("      \"profile\": {\n");
         builder.append("        \"possibleType\": \"").append(jsonEscape(profile.getPossibleType())).append("\",\n");
         builder.append("        \"confidence\": \"").append(jsonEscape(profile.getConfidence())).append("\",\n");
+        builder.append("        \"confidenceKind\": \"profile-family\",\n");
         builder.append("        \"entry\": \"").append(jsonEscape(profile.getEntry())).append("\",\n");
         builder.append("        \"loader\": \"").append(jsonEscape(profile.getLoader())).append("\",\n");
         builder.append("        \"crypto\": \"").append(jsonEscape(profile.getCrypto())).append("\",\n");
@@ -1747,6 +2128,21 @@ public class Agent {
             ScanStatusWriter.write(outputDirectory, state, startedAt, System.currentTimeMillis(), partial, message);
         }
 
+        private synchronized void update(String state, String message) {
+            if (terminal) {
+                return;
+            }
+            ScanStatusWriter.write(outputDirectory, state, startedAt, 0L, false, message);
+        }
+
+        private synchronized void cancelByUser(String message) {
+            if (terminal) {
+                return;
+            }
+            terminal = true;
+            ScanStatusWriter.write(outputDirectory, "cancelled", startedAt, System.currentTimeMillis(), true, message);
+        }
+
         private static String safeMessage(Throwable error) {
             if (error == null || error.getMessage() == null) {
                 return "";
@@ -1763,9 +2159,20 @@ public class Agent {
         private final String status;
         private final WebShellProfile profile;
         private final List<RuntimeComponentScanner.ComponentDescriptor> runtimeComponents;
+        private final FindingClassification classification;
         private final int originalOrder;
+        private boolean indexVisible = true;
+        private String reportGroupKey = "";
+        private int groupSize = 1;
+        private int relatedHelperCount;
+        private String relatedTo = "";
+        private ReportItem groupLeader;
+        private final List<ReportItem> groupedItems = new ArrayList<ReportItem>();
 
-        private ReportItem(Class<?> clazz, DetectionResult detectionResult, File classFile, File sourceFile, String status, WebShellProfile profile, List<RuntimeComponentScanner.ComponentDescriptor> runtimeComponents, int originalOrder) {
+        private ReportItem(Class<?> clazz, DetectionResult detectionResult, File classFile, File sourceFile,
+                           String status, WebShellProfile profile,
+                           List<RuntimeComponentScanner.ComponentDescriptor> runtimeComponents,
+                           FindingClassification classification, int originalOrder) {
             this.clazz = clazz;
             this.detectionResult = detectionResult;
             this.classFile = classFile;
@@ -1773,6 +2180,7 @@ public class Agent {
             this.status = status;
             this.profile = profile;
             this.runtimeComponents = runtimeComponents;
+            this.classification = classification;
             this.originalOrder = originalOrder;
         }
     }
@@ -1807,9 +2215,22 @@ public class Agent {
         private boolean writeJson = true;
         private boolean incremental = false;
         private String outputDir = "";
+        private String scanMode = "standard";
+        private boolean deepForce = false;
+        private int deepConfirmThreshold = 512;
+        private int standardCandidateCount;
+        private int totalCandidateCount;
+        private int additionalCandidateCount;
+        private long captureElapsedMs;
+        private long deepPlanningElapsedMs;
+        private String candidatePlanSummary = "";
 
         private boolean isPayloadSweepAll(){
             return "all".equalsIgnoreCase(payloadSweep);
+        }
+
+        private boolean isDeep(){
+            return "deep".equalsIgnoreCase(scanMode);
         }
 
         private static AgentOptions parse(String agentArgs){
@@ -1877,6 +2298,19 @@ public class Agent {
                     options.incremental = "true".equalsIgnoreCase(value);
                 }else if("outputDir".equals(key)){
                     options.outputDir = value;
+                }else if("scanMode".equals(key)){
+                    options.scanMode = "deep".equalsIgnoreCase(value) ? "deep" : "standard";
+                }else if("deepForce".equals(key)){
+                    options.deepForce = "true".equalsIgnoreCase(value);
+                }else if("deepConfirmThreshold".equals(key)){
+                    try{
+                        options.deepConfirmThreshold = Integer.parseInt(value);
+                        if(options.deepConfirmThreshold < 0){
+                            options.deepConfirmThreshold = 512;
+                        }
+                    }catch (Throwable ignored){
+                        options.deepConfirmThreshold = 512;
+                    }
                 }
             }
             return options;

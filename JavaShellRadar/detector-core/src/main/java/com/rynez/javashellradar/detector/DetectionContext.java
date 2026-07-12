@@ -15,6 +15,9 @@ public class DetectionContext {
     private String location;
     private byte[] bytecode;
     private String decompiledText;
+    private boolean suppressTrustedCodeSourceDiscount;
+    private boolean codeSourceBytecodeCompared;
+    private boolean codeSourceBytecodeMatch;
 
     public static DetectionContext fromClass(Class targetClass) {
         DetectionContext context = new DetectionContext();
@@ -105,5 +108,29 @@ public class DetectionContext {
 
     public void setDecompiledText(String decompiledText) {
         this.decompiledText = decompiledText;
+    }
+
+    public boolean isSuppressTrustedCodeSourceDiscount() {
+        return suppressTrustedCodeSourceDiscount;
+    }
+
+    public void setSuppressTrustedCodeSourceDiscount(boolean suppressTrustedCodeSourceDiscount) {
+        this.suppressTrustedCodeSourceDiscount = suppressTrustedCodeSourceDiscount;
+    }
+
+    public boolean isCodeSourceBytecodeCompared() {
+        return codeSourceBytecodeCompared;
+    }
+
+    public void setCodeSourceBytecodeCompared(boolean codeSourceBytecodeCompared) {
+        this.codeSourceBytecodeCompared = codeSourceBytecodeCompared;
+    }
+
+    public boolean isCodeSourceBytecodeMatch() {
+        return codeSourceBytecodeMatch;
+    }
+
+    public void setCodeSourceBytecodeMatch(boolean codeSourceBytecodeMatch) {
+        this.codeSourceBytecodeMatch = codeSourceBytecodeMatch;
     }
 }

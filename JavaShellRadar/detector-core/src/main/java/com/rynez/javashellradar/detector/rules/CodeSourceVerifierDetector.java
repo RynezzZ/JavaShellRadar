@@ -38,15 +38,33 @@ public class CodeSourceVerifierDetector implements Detector {
             return;
         }
         Verification verification = verify(location, className);
+        boolean matchedLocalClass = verification.status == VerificationStatus.MATCHED_ARCHIVE
+                || verification.status == VerificationStatus.MATCHED_DIRECTORY;
+        boolean bytecodeMismatch = matchedLocalClass && context.isCodeSourceBytecodeCompared()
+                && !context.isCodeSourceBytecodeMatch();
+        if (matchedLocalClass && context.isCodeSourceBytecodeCompared()) {
+            if (bytecodeMismatch) {
+                result.addEvidence(new Evidence(getName(), "memory-disk-bytecode-mismatch",
+                        "Captured bytecode differs from the matching CodeSource class entry",
+                        0, "codesource.modified"));
+            } else {
+                result.addEvidence(new Evidence(getName(), "memory-disk-bytecode-match",
+                        "Captured bytecode is semantically equivalent to the matching CodeSource class entry",
+                        0, "codesource.memory-match"));
+            }
+        }
         if (verification.status == VerificationStatus.MATCHED_ARCHIVE) {
             if (isGeneratedJspClass(className)) {
                 return;
             }
-            int discount = hasStrongRuntimeEvidence(result) ? TRUSTED_WEAK_DISCOUNT : TRUSTED_DISCOUNT;
+            boolean suppressDiscount = context.isSuppressTrustedCodeSourceDiscount() && !context.isCodeSourceBytecodeMatch();
+            int discount = suppressDiscount ? 0
+                    : (hasStrongRuntimeEvidence(result) ? TRUSTED_WEAK_DISCOUNT : TRUSTED_DISCOUNT);
             result.addEvidence(new Evidence(getName(), "local-class-verified",
                     "CodeSource contains matching class entry: " + verification.detail,
                     discount, "codesource.trusted"));
-            if (isTrustedFrameworkInfrastructure(className, result, verification.detail)) {
+            if (!bytecodeMismatch && !suppressDiscount
+                    && isTrustedFrameworkInfrastructure(context, className, result, verification.detail)) {
                 result.addEvidence(new Evidence(getName(), "verified-framework-infrastructure",
                         "Verified framework infrastructure class is de-prioritized: " + className,
                         TRUSTED_FRAMEWORK_INFRASTRUCTURE_DISCOUNT, "codesource.framework"));
@@ -214,11 +232,12 @@ public class CodeSourceVerifierDetector implements Detector {
                 || tags.contains("source");
     }
 
-    private static boolean isTrustedFrameworkInfrastructure(String className, DetectionResult result, String detail) {
+    private static boolean isTrustedFrameworkInfrastructure(DetectionContext context, String className,
+                                                              DetectionResult result, String detail) {
         if (className == null || result == null) {
             return false;
         }
-        if (!isTrustedInfrastructureClass(className, detail)) {
+        if (!isTrustedInfrastructureClass(context, className, detail)) {
             return false;
         }
         Set<String> tags = result.getTags();
@@ -234,14 +253,19 @@ public class CodeSourceVerifierDetector implements Detector {
                 && !tags.contains("deserialize");
     }
 
-    private static boolean isTrustedInfrastructureClass(String className, String detail) {
+    private static boolean isTrustedInfrastructureClass(DetectionContext context, String className, String detail) {
+        String normalized = detail == null ? "" : detail.replace('\\', '/').toLowerCase();
+        if ("org.apache.jasper.servlet.JspServlet".equals(className)) {
+            return context != null && context.isCodeSourceBytecodeCompared() && context.isCodeSourceBytecodeMatch()
+                    && (normalized.indexOf("tomcat-embed-jasper") >= 0
+                    || normalized.indexOf("/org/apache/jasper/") >= 0);
+        }
         if (className.startsWith("io.netty.") || className.startsWith("reactor.netty.")) {
             return true;
         }
         if (!className.startsWith("org.springframework.web.") && !className.startsWith("org.springframework.http.")) {
             return false;
         }
-        String normalized = detail == null ? "" : detail.replace('\\', '/').toLowerCase();
         return normalized.indexOf("/org/springframework/") >= 0
                 || normalized.indexOf("/spring-web/") >= 0
                 || normalized.indexOf("/spring-webflux/") >= 0

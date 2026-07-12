@@ -55,6 +55,10 @@ Useful options:
 --bytecode-batch-size <count>   classes per bytecode capture batch
 --attach-timeout-sec <seconds>  attach handshake timeout, default 300, 0 disables timeout
 --scan-timeout-sec <seconds>    end-to-end scan timeout, default 300, 0 disables timeout
+--scan-mode <standard|deep>     bytecode candidate strategy, default standard
+--deep                          shorthand for --scan-mode deep
+--deep-confirm-threshold <n>    ask before deep mode captures more than n classes, default 512
+--deep-force                    skip the deep candidate-count confirmation
 --json <true|false>             write result.json, default true
 --incremental                   mark status by comparing the local cache
 ```
@@ -67,7 +71,13 @@ Results are written under:
 
 Common files include `result.md`, `result.txt`, `result.json`, dumped class files, decompiled Java output, runtime component inventory, and bytecode capture diagnostics.
 
-Each run also writes `scan-status.properties`. The attach entry point only accepts the scan and starts a guarded worker thread, then returns immediately so the target JVM's Attach Listener is not occupied for the duration of the scan. The CLI waits for a terminal `completed`, `failed`, `timed_out`, or `busy` state and returns a non-zero exit code unless the state is `completed`.
+Each run also writes `scan-status.properties`. The attach entry point only accepts the scan and starts a guarded worker thread, then returns immediately so the target JVM's Attach Listener is not occupied for the duration of the scan. The CLI handles the non-terminal `confirmation_required` state and waits for a terminal `completed`, `failed`, `timed_out`, `cancelled`, or `busy` state. It returns a non-zero exit code unless the state is `completed`.
+
+## Scan Modes
+
+`standard` preserves the original outlook-score candidate selection and is the default for routine production scans. `deep` expands memory-bytecode capture for protected framework hooks, high-value runtime components, missing or late-modified CodeSource artifacts, unexpected application class loaders, and runtime entry classes whose on-disk bytecode already contains high-risk behavior. Large Controller/Servlet sets are first inspected from their on-disk class entries so trusted business entry classes do not all require JVM retransformation.
+
+When the planned deep capture count exceeds `--deep-confirm-threshold`, an interactive CLI asks whether to continue. Non-interactive execution rejects the oversized deep scan safely; use `--deep-force` after reviewing the planned count, or raise the threshold explicitly. The threshold is a warning boundary rather than a hard truncation, and the report records standard/deep candidate counts plus planning and capture time for environment-specific tuning.
 
 ## Detection Notes
 
