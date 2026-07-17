@@ -8,10 +8,10 @@ JavaShellRadar 只进行扫描，不会卸载类、删除组件或修改容器�
 
 ## 主要能力
 
-- 无需重启应用，Attach 到运行中的 JVM 并检查已经加载的类。
-- 在运行时结构允许安全访问时，恢复 Filter、Servlet、Listener、Valve、WebSocket、Spring MVC/WebFlux、Jetty、Undertow、WebLogic、Netty 和 Reactor Netty 等注册关系。
+- Attach 到运行中的 JVM 并检查已经加载的类。
+- 在运行时结构允许安全访问时，读取 Filter、Servlet、Listener、Valve、WebSocket、Spring MVC/WebFlux、Jetty、Undertow、WebLogic、Netty 和 Reactor Netty 等组件注册关系。
 - 综合类结构、注解、ClassLoader、CodeSource、运行时注册、字节码行为、载荷常量以及关键请求链路完整性，不依赖单一特征下结论。
-- 在磁盘来源可用时，将捕获的内存字节码与对应磁盘文件进行一致性验证，区分内存威胁和磁盘一致的应用风险。
+- 将捕获的内存字节码与对应磁盘文件进行一致性验证，区分内存威胁和磁盘一致的应用风险。
 - 提供适合日常生产扫描的快速 `standard` 模式，以及需要主动启用、覆盖范围更广的 `deep` 模式。
 - 使用 Attach 超时、全局扫描超时、单任务锁、分批 Retransform、中断检查和终态文件保护生产环境稳定性。
 - 输出 Markdown、文本和 JSON 报告，同时保留 Class 文件、反编译源码、运行时组件清单和诊断信息。
@@ -20,15 +20,15 @@ JavaShellRadar 只进行扫描，不会卸载类、删除组件或修改容器�
 
 一个类从扫描开始到进入报告，主要会经过以下阶段：
 
-1. **Attach 与任务隔离**——CLI 为本次扫描创建独立输出目录并加载 Agent。Attach Listener 只负责接收请求和启动受保护的扫描线程，随后立即返回；Attach 过程和完整扫描分别使用独立的超时计时。
-2. **运行时发现**——JavaShellRadar 枚举 JVM 已加载类，并先判断当前实际存在的容器或框架，只启动相关的运行时扫描阶段。能够安全恢复的组件注册、URL 映射、应用上下文和 Pipeline 位置会关联到具体类。
-3. **类的初步判断**——对每个符合条件的类检查继承关系、接口、注解、类名与包名特征、ClassLoader、CodeSource、运行时角色等低成本信号。常见框架包名不会被当作全局白名单。
-4. **候选规划**——`standard` 模式根据初步判断选择需要捕获字节码的类；`deep` 模式还会关注高价值运行时入口、受保护的框架请求链路、缺失或发生变化的 CodeSource、异常应用 ClassLoader，以及磁盘字节码中已经存在高风险行为的入口。磁盘预筛选可以避免普通业务 Controller 或 Servlet 全部触发 JVM Retransform。
-5. **受控字节码捕获**——候选类按限定批次执行 Retransform。临时捕获 Transformer 使用结束后会被移除，同时通过全局和单类中断检查，避免某个处理缓慢的类无限占用整轮扫描。
+1. **Attach 与任务隔离**——CLI 为本次扫描创建独立输出目录并加载 Agent。
+2. **运行时发现**——JavaShellRadar 枚举 JVM 已加载类，并先判断当前实际存在的容器或框架，启动相关的运行时扫描阶段。
+3. **类的初步判断**——对每个符合条件的类检查继承关系、接口、注解、类名与包名特征、ClassLoader、CodeSource、运行时角色等低成本信号。
+4. **候选规划**——`standard` 模式根据初步判断阶段的结果选择需要捕获字节码的类；`deep` 模式还会关注入口、重要框架类、缺失或发生变化的 CodeSource、异常应用 ClassLoader。
+5. **受控字节码捕获**——候选类按限定批次执行 Retransform。
 6. **字节码与载荷分析**——检查危险调用链、命令或脚本执行、动态类定义、反射、请求对象访问、代理与隧道行为、反序列化、内嵌 Class 载荷、加密与编码阶段，以及关键请求链路是否被 Agent 修改。
-7. **CodeSource 验证与证据组合**——如果类具有可用的磁盘来源，会将内存中的表示与对应文件进行比较，然后综合运行时注册、字节码行为、载荷证据和磁盘一致性。磁盘一致的业务风险仍会被保留，但会与疑似无文件或被修改的内存威胁分开展示。
-8. **分类与报告**——结果会包含行为分、内存风险判断、发现分类，以及在特征足够稳定时给出的类型画像。同一载荷出现在多个 ClassLoader 时会在报告索引中聚合，但所有受影响的 ClassLoader 和应用 Context 仍会保留在详情及 JSON 中。
-9. **结束与清理**——CLI 等待明确的扫描终态，超时或取消会被显式记录；只有扫描成功完成时才返回零退出码。
+7. **CodeSource 验证与证据组合**——如果类具有可用的磁盘来源，会将内存中的表示与对应文件进行比较，然后综合运行时注册、字节码行为、载荷证据和磁盘一致性。
+8. **分类与报告**——结果会包含行为分、内存风险判断、发现分类，以及在特征足够稳定时给出的类型画像。
+9. **结束与清理**
 
 单独的接口、注解、类名或 CodeSource 结果都不应被视为恶意结论，报告来自多维证据组合。
 
@@ -36,18 +36,16 @@ JavaShellRadar 只进行扫描，不会卸载类、删除组件或修改容器�
 
 当前可以恢复以下运行时注册关系：
 
-| 环境 | 运行时入口与关联关系 |
+| 环境 | 运行时入口与关联 |
 | --- | --- |
-| Apache Tomcat | Filter、Servlet、Listener、Valve、JSR 356 WebSocket Endpoint、HTTP UpgradeProtocol、Web 应用 Context，以及内嵌的 Spring MVC/WebFlux 入口 |
+| Apache Tomcat | Filter、Servlet、Listener、Valve、JSR 356 WebSocket Endpoint、HTTP UpgradeProtocol |
 | TongWeb | 支持的 TongWeb 包结构下与 Tomcat 兼容的 Filter、Servlet、Listener、Valve、WebSocket、应用 Context 和映射关系 |
-| Eclipse Jetty | Filter、Servlet、Listener、JSR 356 WebSocket Endpoint、`HttpConfiguration.Customizer`，以及内嵌的 Spring MVC/WebFlux 入口 |
-| Undertow | Deployment 中的 Filter、Servlet、Listener 定义，已托管的 Filter/Servlet 实例，以及内嵌的 Spring MVC/WebFlux 入口 |
-| WebLogic | Web 应用中的 Filter、Servlet、请求 Listener 注册和映射 |
-| Spring MVC | HandlerInterceptor、Controller/HandlerMethod、HandlerMap、RequestHandler 和 Spring WebSocket 注册 |
+| Eclipse Jetty | Filter、Servlet、Listener、JSR 356 WebSocket Endpoint、`HttpConfiguration.Customizer` |
+| Undertow | Filter、Servlet、Listener |
+| WebLogic | Filter、Servlet、Listener |
+| Spring MVC | HandlerInterceptor、Controller/HandlerMethod、HandlerMap、RequestHandler 和 Spring WebSocket |
 | Spring WebFlux | WebFilter、WebHandler、Controller/HandlerMethod、HandlerMap 和 Servlet Adapter 链路 |
-| Netty / Reactor Netty | ChannelPipeline 中的 Handler，以及 Reactor Netty PipelineConfigurer |
-
-不同产品版本和厂商定制版本的内部结构可能不同。如果某个注册表无法安全恢复，类结构与字节码检测仍会继续执行，并将缺失的运行时关联记录为诊断信息，而不是静默地将该类视为可信。
+| Netty / Reactor Netty | Handler、Reactor Netty PipelineConfigurer |
 
 ## 支持的入口和行为类型
 
@@ -146,12 +144,11 @@ Markdown 报告会将内存威胁和活动运行时入口，与磁盘一致的�
 
 ## 局限性
 
-- JavaShellRadar 检查目标 JVM 中已经加载的类，不能替代文件系统 WebShell 扫描。
-- 从未被请求或编译的 JSP 可能尚未形成已加载类，因此不会出现在结果中。
+- JavaShellRadar 检查目标 JVM 中已经加载的类，不能替代文件系统 WebShell 扫描。从未被请求或编译的 JSP 可能尚未形成已加载类，因此不会出现在结果中。
 - 运行时注册恢复属于尽力而为，可能受到容器版本、厂商补丁、模块访问限制和应用拓扑影响。
-- 磁盘一致只能降低内存马置信度，不能证明对应业务代码本身安全。
+- 如果攻击者通过可 Retransform 的 Transformer 修改已加载类，并在扫描前注销该 Transformer，JavaShellRadar 后续为捕获字节码而触发 Retransform 时，可能只能取得修改前的基线字节码，同时将目标方法体恢复到基线。这会导致修改证据丢失并改变当前运行状态；该现象已在 JDK 8、11、17 和 25 上复现。
 - JavaShellRadar 输出证据和分析材料，隔离、清除和应用修复仍需由操作人员完成。
 
 ## 致谢
 
-JavaShellRadar 借鉴了 copagent 的部分思路和代码路径，以及 RASP 运行时分析的实践经验。项目使用 ASM 进行字节码分析，并使用 CFR 完成反编译。
+JavaShellRadar 借鉴了 Arthas、copagent 的部分思路和代码路径，以及 RASP 运行时分析的实践经验。项目使用 ASM 进行字节码分析，并使用 CFR 完成反编译。

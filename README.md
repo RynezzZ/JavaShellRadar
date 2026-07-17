@@ -8,10 +8,10 @@ JavaShellRadar is scan-only. It does not unload classes, remove components, or m
 
 ## Features
 
-- Attach to a running JVM and inspect already loaded classes without restarting the application.
-- Recover live Filter, Servlet, Listener, Valve, WebSocket, Spring MVC/WebFlux, Jetty, Undertow, WebLogic, Netty, and Reactor Netty registrations where the runtime exposes them safely.
+- Attach to a running JVM and inspect already loaded classes.
+- Read Filter, Servlet, Listener, Valve, WebSocket, Spring MVC/WebFlux, Jetty, Undertow, WebLogic, Netty, and Reactor Netty registrations where runtime structures can be accessed safely.
 - Combine class shape, annotations, class loaders, CodeSource, runtime registration, bytecode behavior, payload constants, and protected request-path integrity instead of relying on a single indicator.
-- Compare captured memory bytecode with the corresponding disk artifact when it is available, separating memory threats from disk-backed application risk.
+- Compare captured memory bytecode with the corresponding disk artifact, separating memory threats from disk-backed application risk.
 - Use a fast `standard` mode for routine production scans and an opt-in `deep` mode for broader candidate analysis.
 - Guard Attach and scanning with timeouts, a single-scan lock, batched retransformation, cancellation checks, and terminal status files.
 - Produce Markdown, text, and JSON reports together with captured class files, decompiled source, runtime inventories, and diagnostics.
@@ -20,15 +20,15 @@ JavaShellRadar is scan-only. It does not unload classes, remove components, or m
 
 A class moves through the following stages before it appears in a report:
 
-1. **Attach and scan isolation** — the CLI creates a unique run directory and attaches the agent. The Attach Listener only accepts the request and starts a guarded scan worker, then returns. Attach and end-to-end scan timeouts are tracked independently.
-2. **Runtime discovery** — JavaShellRadar inventories loaded classes and first checks which supported containers or frameworks are actually present. Only relevant runtime scanners are activated. Recoverable registrations, mappings, contexts, and pipeline positions are associated with their concrete classes.
-3. **Initial class assessment** — every eligible class is evaluated using its hierarchy, interfaces, annotations, name and package shape, class loader, CodeSource, runtime role, and other low-cost signals. A common framework package is not treated as a blanket whitelist.
-4. **Candidate planning** — `standard` mode selects bytecode candidates from the initial assessment. `deep` mode additionally considers high-value runtime entries, protected framework hooks, missing or changed CodeSource artifacts, unusual application class loaders, and risky disk bytecode. Disk pre-filtering prevents ordinary business entry classes from all requiring JVM retransformation.
-5. **Controlled bytecode capture** — candidates are retransformed in bounded batches. The temporary capture transformer is removed after use, while global and per-class cancellation checks prevent one slow class from holding the complete scan indefinitely.
-6. **Bytecode and payload analysis** — captured code is inspected for dangerous invocation chains, command or script execution, dynamic class definition, reflection, request access, proxy/tunnel behavior, deserialization, embedded class payloads, encryption/encoding stages, and modifications to protected request paths.
-7. **CodeSource verification and correlation** — when a class has a usable disk origin, its in-memory representation is compared with the corresponding artifact. Runtime registration, bytecode behavior, payload evidence, and disk consistency are then evaluated together. Disk-backed business risk remains visible but is separated from likely fileless or modified memory threats.
-8. **Classification and reporting** — findings receive a behavior score, a memory-risk assessment, a category, and a profile where a stable family or behavior pattern can be identified. Repeated payloads across multiple class loaders are grouped in the report index while every affected class loader and application context remains available in the details and JSON output.
-9. **Completion and cleanup** — the CLI waits for a terminal scan state, reports timeout or cancellation explicitly, and exits non-zero unless the scan completed successfully.
+1. **Attach and scan isolation** — the CLI creates a separate output directory for the scan and loads the agent.
+2. **Runtime discovery** — JavaShellRadar enumerates loaded JVM classes, determines which supported containers or frameworks are present, and starts the relevant runtime scan stages.
+3. **Initial class assessment** — every eligible class is checked using low-cost signals such as hierarchy, interfaces, annotations, class and package names, class loader, CodeSource, and runtime role.
+4. **Candidate planning** — `standard` mode selects bytecode candidates from the initial assessment. `deep` mode also considers entry points, important framework classes, missing or changed CodeSource artifacts, and unusual application class loaders.
+5. **Controlled bytecode capture** — candidates are retransformed in bounded batches.
+6. **Bytecode and payload analysis** — captured code is checked for dangerous invocation chains, command or script execution, dynamic class definition, reflection, request access, proxy and tunnel behavior, deserialization, embedded class payloads, encryption and encoding stages, and modifications to protected request paths.
+7. **CodeSource verification and evidence correlation** — when a class has a usable disk origin, its in-memory representation is compared with the corresponding artifact, then combined with runtime registration, bytecode behavior, payload evidence, and disk consistency.
+8. **Classification and reporting** — results include a behavior score, memory-risk assessment, finding category, and a profile when the evidence is sufficiently stable.
+9. **Completion and cleanup**
 
 No individual interface, annotation, class name, or CodeSource result is intended to prove maliciousness on its own. Reporting is based on correlated evidence.
 
@@ -38,16 +38,14 @@ Runtime registration recovery currently covers:
 
 | Environment | Runtime entries and relationships |
 | --- | --- |
-| Apache Tomcat | Filter, Servlet, Listener, Valve, JSR 356 WebSocket endpoint, HTTP upgrade protocol, web application context, and embedded Spring MVC/WebFlux entries |
-| TongWeb | Tomcat-compatible Filter, Servlet, Listener, Valve and WebSocket paths across supported TongWeb package variants, plus application contexts and mappings |
-| Eclipse Jetty | Filter, Servlet, Listener, JSR 356 WebSocket endpoint, `HttpConfiguration.Customizer`, and embedded Spring MVC/WebFlux entries |
-| Undertow | Deployment Filter, Servlet and Listener definitions, managed Filter/Servlet instances, and embedded Spring MVC/WebFlux entries |
-| WebLogic | Web application Filter, Servlet and request Listener registrations and mappings |
-| Spring MVC | HandlerInterceptor, Controller/handler method, handler map, request handler, and Spring WebSocket registration |
+| Apache Tomcat | Filter, Servlet, Listener, Valve, JSR 356 WebSocket endpoint, HTTP UpgradeProtocol |
+| TongWeb | Tomcat-compatible Filter, Servlet, Listener, Valve and WebSocket paths under supported TongWeb package structures, plus application contexts and mappings |
+| Eclipse Jetty | Filter, Servlet, Listener, JSR 356 WebSocket endpoint, `HttpConfiguration.Customizer` |
+| Undertow | Filter, Servlet and Listener |
+| WebLogic | Filter, Servlet and Listener |
+| Spring MVC | HandlerInterceptor, Controller/handler method, handler map, request handler, and Spring WebSocket |
 | Spring WebFlux | WebFilter, WebHandler, controller/handler method, handler map, and servlet-adapter chains |
-| Netty / Reactor Netty | ChannelPipeline handlers and Reactor Netty pipeline configurers |
-
-Runtime internals differ between product versions and vendor builds. When a registration table cannot be recovered safely, class-shape and bytecode detection still run, and the missing runtime relationship is recorded as diagnostic information rather than silently treated as trusted.
+| Netty / Reactor Netty | Handler and Reactor Netty PipelineConfigurer |
 
 ## Supported Entry and Behavior Types
 
@@ -146,12 +144,11 @@ The Markdown report separates memory threats and active runtime hooks from disk-
 
 ## Limitations
 
-- JavaShellRadar inspects classes already loaded in the target JVM; it does not replace filesystem webshell scanning.
-- A JSP that has never been requested or compiled may not exist as a loaded class.
+- JavaShellRadar inspects classes already loaded in the target JVM; it does not replace filesystem webshell scanning. A JSP that has never been requested or compiled may not yet exist as a loaded class and therefore will not appear in the results.
 - Runtime registration recovery is best-effort and can vary with container versions, vendor patches, module access, and application topology.
-- Disk consistency lowers memory-shell confidence but does not prove that the underlying application code is safe.
+- If an attacker modifies an already loaded class with a retransformation-capable Transformer and removes that Transformer before scanning, the retransformation used by JavaShellRadar to capture bytecode may expose only the pre-modification baseline and restore the target method body to that baseline. This can lose the modification evidence and change the current runtime state; the behavior was reproduced on JDK 8, 11, 17, and 25.
 - JavaShellRadar reports evidence and artifacts; containment, removal, and application repair remain operator actions.
 
 ## Credits
 
-JavaShellRadar builds on ideas and code paths from copagent and on lessons from RASP-style runtime analysis. It uses ASM for bytecode inspection and CFR for decompilation.
+JavaShellRadar builds on ideas and code paths from Arthas and copagent, together with practical experience from RASP-style runtime analysis. It uses ASM for bytecode inspection and CFR for decompilation.
