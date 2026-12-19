@@ -13,6 +13,7 @@ target/
 **/target/
 dependency-reduced-pom.xml
 **/dependency-reduced-pom.xml
+cli/src/main/resources/agent.jar
 
 # Runtime scan output
 .copagent/
@@ -20,7 +21,7 @@ dependency-reduced-pom.xml
 .javashellradar/
 **/.javashellradar/
 
-# Internal planning and validation notes are kept in local branches only.
+# Internal planning and validation notes are kept locally only
 DESIGN.md
 PHASE1_IMPLEMENTATION.md
 conversation-notes.md
@@ -29,7 +30,8 @@ T2test.txt
 logs/
 **/logs/
 
-# Packaged/generated artifacts
+# Packaged / release artifacts
+release/
 *.jar
 *.war
 *.ear
@@ -38,7 +40,7 @@ logs/
 *.tar.gz
 *.tgz
 
-# Local temp/cache files
+# Local temp / cache files
 *.tmp
 *.temp
 *.log
