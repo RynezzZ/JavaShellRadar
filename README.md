@@ -1,124 +1,111 @@
 # JavaShellRadar
 
-[简体中文](README.zh-CN.md) | English
+简体中文 | [English](README.en.md)
 
-JavaShellRadar is a standalone, read-only JVM memory-shell scanner. Attach it to a running Java process with a single JAR — no Arthas or agent pre-installation required — to correlate live container registrations, JVM `Instrumentation` state, bytecode behavior, and on-disk `CodeSource` integrity into structured incident-response reports.
+JavaShellRadar 是一个独立、纯只读的 JVM 运行时内存马扫描工具。无需预先部署 Agent，也不依赖 Arthas，单 JAR Attach 到目标 Java 进程即可分析已加载类、运行态字节码与磁盘文件的一致性，输出便于应急排查和人工复核的取证报告。
 
-It never unloads classes, patches methods, removes filters/transformers, or mutates container state.
+工具全程只读，不会卸载类、修改字节码、移除容器组件或改变目标进程运行状态。
 
-## What It Detects
+## 检测流程与能力概览
 
-### 1. Container & Framework Runtime Matrix
+JavaShellRadar 的核心扫描基于 JVM 已加载类与字节码特征，**不局限于特定 Web 容器或框架版本**——即使面对未适配的小众容器、自研框架或普通 Java 进程，依然可以通过通用扫描链检出无文件内存马与字节码篡改。
 
-JavaShellRadar inspects live container registries (without triggering lazy component instantiation) and resolves `Thread` runnables via JNI on JDK 17/21+ with zero `--add-opens` flags.
+一次完整扫描大致分为四个阶段：
 
-| Container / Framework | Runtime Entries Discovered |
+1. **Agent 与 Transformer 盘点**  
+   遍历全 JVM 的 `Instrumentation` 与已注册 `ClassFileTransformer`，识别外部 Agent 注册的转换器；同时通过内置 JVMTI 只读探针直接核验常见请求分发宿主类的运行态字节码，尽量避免触发 `retransformClasses`。
+2. **运行时挂载关联（可选增强）**  
+   在不触发组件懒加载的前提下，读取常见容器与框架（如 Tomcat/TongWeb、Jetty、Undertow、Spring MVC/WebFlux、Netty、Struts2 以及 WebLogic、BES、GlassFish、Resin、Apusic、WebSphere 等）的实时注册表，用来补抓无标准接口/注解的动态挂载，并在报告中关联具体生效路径。遇到未覆盖的容器或版本变化时会自动跳过，不影响主扫描流程。
+3. **全量类初筛与字节码分析**  
+   扫描全部已加载类，结合无 `CodeSource`、异常 `ClassLoader`、类名/注解/继承形态筛选高危候选，对字节码执行命令执行、动态加载、脚本引擎、内存代理/隧道及混淆伪装等规则检测，并与本地磁盘归档（支持普通 JAR、Spring Boot 3.2+ 嵌套归档及 Multi-Release JAR）做语义级比对。
+4. **分级输出与取证留档**  
+   将结果拆分为“内存威胁与活动运行时入口”和“磁盘一致的应用风险”两类，减少业务自带高危功能带来的误报干扰，并按需留存 `.class` 字节码与反编译源码。
+
+### Agent 注入检测与合法 APM 共存
+
+| 场景 | 检测说明 |
 | --- | --- |
-| **Apache Tomcat** | `Filter`, `Servlet`, `Listener`, `Valve`, `ProxyValve` (including unwrapped delegate targets), JSR 356 `WebSocket`, Connector `UpgradeProtocol` |
-| **TongWeb** | Tomcat/Thor/Container-compatible `Filter`, `Servlet`, `Listener`, `Valve`, `ProxyValve`, `WebSocket`, `UpgradeProtocol` |
-| **Eclipse Jetty (9–12)** | `Server` handler tree (including custom `AbstractHandler` delegate wrappers), `ee8`/`ee9`/`ee10`/`ee11` `Filter`, `Servlet`, `Listener`, `HttpConfiguration.Customizer`, JSR 356 & native `WebSocketMappings` |
-| **Undertow** | `HttpHandler` chain, native `WebSocketProtocolHandshakeHandler` callbacks, `Deployment` `Filter`, `Servlet`, `Listener` |
-| **Spring MVC** | `HandlerInterceptor`, `Controller` / `HandlerMethod`, `HandlerMapping` maps, Spring `WebSocketHandler` |
-| **Spring WebFlux** | `WebFilter`, `WebHandler`, `WebExceptionHandler`, `HandlerFunction`, `HandlerFilterFunction`, Reactive `WebSocketHandler`, `DispatcherHandler` mappings |
-| **Netty / Reactor Netty / XXL-Job** | `ChannelPipeline` handlers (NIO & Linux Epoll), `ChannelInitializer` / `ServerBootstrapAcceptor` child handlers, `ChannelPipelineConfigurer` |
-| **Struts2** | `Dispatcher` -> `ActionConfig` mappings (both `xwork2` and Struts 7 `org.apache.struts2`) |
-| **Enterprise Servlet Containers** | **WebLogic**, **BES**, **GlassFish / Payara / InforSuite**, **Resin**, **Apusic**, **WebSphere / OpenLiberty** (`Filter`, `Servlet`, `Listener`, and Catalina-style `Valve`) |
-| **Other Class/Bytecode Entries** | Apache/Alibaba Dubbo `Filter`, JSP-generated classes, `ClassFileTransformer` injectors |
+| **Mode A（常驻恶意 `ClassFileTransformer`）** | 盘点全 JVM 已注册的 Transformer（含其他 Agent）；对受保护宿主类走 JVMTI 只读核验，不二次触发目标回调，并自动追扫 Hook 引用的外部辅助类。 |
+| **Mode B（改完后注销恶意 Transformer）** | 直接从运行态 JVMTI 字节码检出宿主类篡改，避免在捕获阶段将内存 Hook 复原而导致漏报或破坏现场。 |
+| **Mode C（`redefineClasses` 修改字节码）** | 通过运行态与磁盘字节码差异及高危调用特征检出。 |
+| **Mode D（磁盘 JAR 投毒）** | 独立核验磁盘归档内对应类的字节码；若本地 JAR 已被篡改，在主报告中置顶告警并提示离线替换完整包。 |
+| **合法 APM / RASP 共存** | 对 SkyWalking、OpenTelemetry、Pinpoint、OpenRASP、JRASP、JaCoCo、Datadog、Elastic、NewRelic 等常见 Agent 校验磁盘落盘，合法插桩单独归入 Agent 审计区，主报告零误报；内存伪造同名包仍会被检出。 |
 
-### 2. Agent Injection & Bytecode Integrity Matrix
+内置预编译 JVMTI 探针支持 `windows-x86_64`、`linux-x86_64`、`linux-aarch64`（GLIBC 2.17+）。在暂未提供原生探针的平台（如 macOS）上会自动回退为 `retransformClasses`，并在报告中标明降级状态及 Mode B 边界。
 
-Protected request-path classes (`ApplicationFilterChain`, `StandardContextValve`, `DispatcherServlet`, Jetty/Undertow/TongWeb/BES/Apusic/WebSphere hook targets) are audited directly from live JVM memory via a bundled C99 JVMTI probe (`GetBytecodes` + `GetConstantPool`) without calling `retransformClasses`.
+## 构建
 
-| Scenario | Behavior |
-| --- | --- |
-| **Mode A** (resident `ClassFileTransformer`) | Full-JVM `InstrumentationImpl` walk locates third-party transformers (even in separate agents); JVMTI probe inspects tampered host without re-triggering the attacker's `transform()` callback; Pass-2 automatically captures and scans external POJO helper classes. |
-| **Mode B** (one-shot transformer removed after hook) | Detected directly from live JVMTI bytecodes **without reverting the live hook** (no false negative, no evidence destruction). |
-| **Mode C** (direct `redefineClasses`) | Detected via live vs. on-disk normalized instruction diff and short-circuit/inline-sink inspection. |
-| **Mode D** (poisoned on-disk JAR) | On-disk class bytes are independently scanned for hooks/sinks; reported in primary findings as `disk-poisoned-agent-hook` (never demoted to disk-backed risk or score-capped) with an offline package-replacement warning. |
-| **Legitimate APM / RASP Coexistence** | On-disk verified agents (SkyWalking, OpenTelemetry, Pinpoint, OpenRASP, JRASP, JaCoCo, Datadog, Elastic, NewRelic, ByteBuddy, etc.) are recorded as `KNOWN_BENIGN_APM` / `BENIGN_APM_INSTRUMENTED` in the Agent audit section with zero false positives in the primary findings table. In-memory spoofed APM package names without a disk entry are still flagged. |
-
-Bundled native JVMTI probe binaries cover `windows-x86_64`, `linux-x86_64`, and `linux-aarch64` (GLIBC 2.17+). On other platforms, JavaShellRadar falls back to `retransformClasses` and explicitly marks `bytecodeCaptureMethod="retransform-fallback"` along with the Mode B caveat in reports.
-
-### 3. Anti-Evasion, Disk Verification & Profiling
-
-- **Obfuscation & Evasion Rules** (gated to memory-only or disk-mismatched classes to avoid business noise): `<clinit>` AES constant decryption, dense XOR string decoding, control-flow flattening (multi-switch + XOR), custom `invokedynamic` bootstrap methods, illegal/invisible/confusable identifiers, and spoofed `$$Lambda$` / `$Proxy` class names (distinguished from genuine JVM hidden Lambdas via `Class.isHidden()` and `isModifiableClass()`).
-- **Behavior & Tunnel Rules**: Command execution (`Runtime.exec`, `ProcessBuilder`, `ProcessImpl.forkAndExec` reflection), `Unsafe` reflection, dynamic class definition, script/EL/SpEL engines, deserialization, `Suo5` / `Suo5 v2` streaming proxies, `ProxyHttp` socket tunnels, WebSocket command shells and tunnels.
-- **Disk & Framework Accuracy**: Supports Spring Boot 3.2+/4.x `jar:nested:` archives, Multi-Release JARs (`META-INF/versions/<ver>/`), bounded nested archive indexing, ASM semantic bytecode normalization (filtering HotSpot `JvmtiClassFileReconstituter` metadata drift on JDK 11–25+), and host-class verification for genuine hidden Lambdas / SpringCGLIB proxies.
-- **Bytecode-First Profiling**: Classifies Godzilla, Behinder, AntSword, NeoreGeorg, Suo5/Suo5 v2, WebSocket shells/proxies, JSP loaders, and Agent hooks from bytecode evidence first, using CFR decompiled source as enrichment when available.
-
-## Build
-
-Main modules compile to **Java 6 bytecode** (`detector-core`, `agent`, `cli`), and the test suite compiles at Java 8. Build with **JDK 8**:
+主模块（`detector-core`、`agent`、`cli`）编译目标为 Java 6 字节码，测试代码为 Java 8，建议使用 **JDK 8** 构建：
 
 ```bash
 mvn clean package
 ```
 
-Offline build (with dependencies cached in `~/.m2`):
+本地已有依赖缓存时可离线构建：
 
 ```bash
 mvn -o clean package
 ```
 
-Output JARs:
+构建产物：
 
-- Standalone CLI (bundles `agent.jar` + native probes): `cli/target/javashellradar.jar`
-- Standalone Agent JAR: `agent/target/agent.jar`
+- 独立 CLI（内嵌 `agent.jar` 与三平台原生探针）：`cli/target/javashellradar.jar`
+- 独立 Agent：`agent/target/agent.jar`
 
-## Usage
+## 使用方法
 
-Run with the same JDK major version as the target JVM (JDK 8, 11, 17, 21+; no `--add-opens` needed):
+使用与目标 JVM 主版本一致的 JDK 运行（已在 JDK 8 / 17 / 21 实测，无需 `--add-opens`）：
 
 ```bash
 java -jar cli/target/javashellradar.jar -p <pid>
 ```
 
-Interactive PID selection (when `jps` is available):
+在 `jps` 可用环境下也可交互选择目标进程：
 
 ```bash
 java -jar cli/target/javashellradar.jar
 ```
 
-### CLI Options
+### 常用参数
 
 ```text
--p, --pid <pid>                 Target JVM PID
--c, --class <pattern>           Scan a specific class name or wildcard pattern
---threshold <score>             Minimum score to report (default: 30)
---bytecode-threshold <score>    Minimum outlook score to capture bytecode (default: 10)
---bytecode-batch-size <count>   Classes per retransform batch (default: 64)
---class-budget-ms <ms>          Soft time budget per class (default: 50)
---payload-sweep <priority|all>  Payload constant sweep scope (default: priority)
---scan-mode <standard|deep>     Candidate strategy (default: standard)
---deep                          Shorthand for --scan-mode deep
---deep-confirm-threshold <n>    Confirm before deep mode captures > n classes (default: 512, 0 disables)
---deep-force                    Skip deep candidate-count confirmation
---no-agent-walk                 Skip full-JVM InstrumentationImpl / JVMTI heap walk on very large heaps
---fail-on-finding               Exit with code 2 if primary findings or tampered agent hosts are detected
---attach-timeout-sec <sec>      Attach handshake timeout (default: 300, 0 disables)
---scan-timeout-sec <sec>        Global scan timeout (default: 300, 0 disables)
---json <true|false>             Write result.json (default: true)
---incremental                   Mark findings as new/known against cache.json (experimental)
+-p, --pid <pid>                 目标 JVM 进程 ID
+-c, --class <pattern>           仅扫描指定类名或通配符模式
+--threshold <score>             进入报告的最低分（默认 30）
+--bytecode-threshold <score>    进入字节码分析的外观分阈值（默认 10）
+--bytecode-batch-size <count>   每批字节码捕获的类数量（默认 64）
+--class-budget-ms <ms>          单类软耗时预算，单位毫秒（默认 50）
+--payload-sweep <priority|all>  载荷常量扫描范围（默认 priority）
+--scan-mode <standard|deep>     扫描模式（默认 standard）
+--deep                          --scan-mode deep 的简写
+--deep-confirm-threshold <n>    Deep 候选数超过该阈值时请求确认（默认 512，0 禁用）
+--deep-force                    跳过 Deep 候选数交互确认
+--no-agent-walk                 跳过全 JVM 实例遍历（适用于超大堆场景）
+--fail-on-finding               检出主报告威胁或被篡改宿主类时以退出码 2 退出
+--attach-timeout-sec <sec>      Attach 握手超时秒数（默认 300，0 禁用）
+--scan-timeout-sec <sec>        全局扫描超时秒数（默认 300，0 禁用）
+--json <true|false>             是否输出 result.json（默认 true）
+--incremental                   基于 cache.json 标记 new/known 状态（实验性）
 ```
 
-### Scan Modes
+### 扫描模式
 
-- `standard` (default): Covers all protected `AgentHookTargets`, all memory-only runtime-registered components, up to 256 disk-backed registered components, suspicious transformers, high-value entry shapes, and classes exceeding `--bytecode-threshold`.
-- `deep`: Expands analysis to remaining runtime components, missing/modified disk artifacts, unusual class loaders, and disk pre-filtered risky classes. Prompts before exceeding `--deep-confirm-threshold` unless `--deep-force` is set.
+- `standard`（默认）：优先覆盖受保护的 Agent 宿主类、无磁盘运行时组件、常见高危接口形态及外观分超阈值类，适合日常快速排查。
+- `deep`：扩大磁盘预筛与异常 ClassLoader 类的字节码检查范围，适合应急深入排查；候选数超过 `--deep-confirm-threshold` 时会暂停确认（自动化执行可传 `--deep-force`）。
 
-## Output Structure
+## 输出产物
 
-Each run writes to an isolated directory next to the JAR:
+每次扫描在 JAR 同级 `.javashellradar/runs/` 下生成独立目录：
 
 ```text
 .javashellradar/runs/<timestamp>_pid<pid>_<process>_<id>/
-├── result.md                   # Summary + Agent/Transformer Audit + Primary/App-Risk tables + details
-├── result.txt                  # Terminal-safe plain-text report (ANSI/control chars escaped)
-├── result.json                 # Strict RFC 8259 JSON (protocolVersion: 2, includes agentAudit & grouping)
-├── scan-status.properties      # Terminal state (completed/failed/timed_out/cancelled/busy) + counts
-├── progress.log                # UTF-8 timestamped progress stream
-├── class/                      # Captured .class bytecode (indexed by identityHashCode)
-├── java/                       # UTF-8 CFR decompiled source
+├── result.md                   # 扫描摘要 + Agent 审计 + 主报告/应用风险双表 + 详情
+├── result.txt                  # 终端安全纯文本报告（已转义控制字符）
+├── result.json                 # 结构化 JSON 报告（protocolVersion: 2）
+├── scan-status.properties      # 扫描终态与统计计数
+├── progress.log                # 实时进度日志
+├── class/                      # 捕获的 .class 字节码
+├── java/                       # 反编译源码（UTF-8）
 └── logs/
     ├── javashellradar.log
     ├── allLoadedClasses.txt
@@ -128,17 +115,13 @@ Each run writes to an isolated directory next to the JAR:
     └── bytecodeCapture.log
 ```
 
-Findings are split into two sections:
-- **Primary findings**: fileless memory shells, tampered live classes, Mode D disk-poisoned agent hooks (`disk-poisoned-agent-hook`), custom-`indy`/spoofed-name evasions, high-confidence JSP webshells, and active runtime hooks with strong malicious behavior.
-- **Disk-backed application risks**: classes whose live bytecode matches the local archive on disk (such as legitimate admin/script features or disk-backed injectors), kept separate so operators can triage memory threats first.
+## 使用边界
 
-## Scope & Boundaries
+- **纯只读取证**：仅负责发现与留证，不做内存马卸载或业务热修复。
+- **仅覆盖已加载类**：尚未被编译加载进 JVM 的磁盘 JSP 或未加载类不在本次运行态扫描范围内。
+- **平台降级边界**：在无内置原生 JVMTI 库的平台上会退回 `retransformClasses`，此时 Mode B 一次性 Hook 在捕获阶段可能被 JVM 复原；具体模式以报告中的 `bytecodeCaptureMethod` 字段为准。
+- **Attach 权限要求**：遵循标准 JVM Attach 机制，需使用目标 JVM 同用户、同架构及兼容版本的 JDK 运行。
 
-- **Read-only forensics**: JavaShellRadar only collects evidence and writes reports. Quarantine, unloading, and remediation stay with the operator.
-- **Loaded classes only**: Uncompiled JSPs or unreferenced classes on disk that have never been loaded by the JVM are outside runtime scan scope.
-- **Fallback mode**: On platforms without a bundled native JVMTI library (for example macOS), bytecode capture falls back to `retransformClasses`; in fallback mode, a transient Mode B hook may be reverted during capture. Check `bytecodeCaptureMethod` in `result.json` or the Agent Audit section of `result.md`.
-- **Same-architecture / same-user attach**: Standard JVM Attach API rules apply (run under the target JVM's OS user, matching architecture and compatible JDK version).
+## 致谢
 
-## Credits
-
-Built with ASM and CFR, informed by JVM Attach / instrumentation tooling patterns from Arthas and copagent.
+项目使用 ASM 进行字节码分析、CFR 进行反编译，并在 JVM Attach 与运行时定位思路上参考了 Arthas 与 copagent 的实践经验。
