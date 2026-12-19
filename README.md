@@ -2,153 +2,143 @@
 
 [简体中文](README.zh-CN.md) | English
 
-JavaShellRadar is a standalone JVM runtime scanner for Java memory shells, malicious request-path hooks, and high-risk web entry points. It attaches to a running JVM, correlates loaded classes with live container registrations, inspects selected bytecode, verifies CodeSource consistency, and writes evidence-rich reports for incident response.
+JavaShellRadar is a standalone, read-only JVM memory-shell scanner. Attach it to a running Java process with a single JAR — no Arthas or agent pre-installation required — to correlate live container registrations, JVM `Instrumentation` state, bytecode behavior, and on-disk `CodeSource` integrity into structured incident-response reports.
 
-JavaShellRadar is scan-only. It does not unload classes, remove components, or modify container state.
+It never unloads classes, patches methods, removes filters/transformers, or mutates container state.
 
-## Features
+## What It Detects
 
-- Attach to a running JVM and inspect already loaded classes.
-- Read Filter, Servlet, Listener, Valve, WebSocket, Spring MVC/WebFlux, Jetty, Undertow, WebLogic, Netty, and Reactor Netty registrations where runtime structures can be accessed safely.
-- Combine class shape, annotations, class loaders, CodeSource, runtime registration, bytecode behavior, payload constants, and protected request-path integrity instead of relying on a single indicator.
-- Compare captured memory bytecode with the corresponding disk artifact, separating memory threats from disk-backed application risk.
-- Use a fast `standard` mode for routine production scans and an opt-in `deep` mode for broader candidate analysis.
-- Guard Attach and scanning with timeouts, a single-scan lock, batched retransformation, cancellation checks, and terminal status files.
-- Produce Markdown, text, and JSON reports together with captured class files, decompiled source, runtime inventories, and diagnostics.
+### 1. Container & Framework Runtime Matrix
 
-## Detection Flow
+JavaShellRadar inspects live container registries (without triggering lazy component instantiation) and resolves `Thread` runnables via JNI on JDK 17/21+ with zero `--add-opens` flags.
 
-A class moves through the following stages before it appears in a report:
-
-1. **Attach and scan isolation** — the CLI creates a separate output directory for the scan and loads the agent.
-2. **Runtime discovery** — JavaShellRadar enumerates loaded JVM classes, determines which supported containers or frameworks are present, and starts the relevant runtime scan stages.
-3. **Initial class assessment** — every eligible class is checked using low-cost signals such as hierarchy, interfaces, annotations, class and package names, class loader, CodeSource, and runtime role.
-4. **Candidate planning** — `standard` mode selects bytecode candidates from the initial assessment. `deep` mode also considers entry points, important framework classes, missing or changed CodeSource artifacts, and unusual application class loaders.
-5. **Controlled bytecode capture** — candidates are retransformed in bounded batches.
-6. **Bytecode and payload analysis** — captured code is checked for dangerous invocation chains, command or script execution, dynamic class definition, reflection, request access, proxy and tunnel behavior, deserialization, embedded class payloads, encryption and encoding stages, and modifications to protected request paths.
-7. **CodeSource verification and evidence correlation** — when a class has a usable disk origin, its in-memory representation is compared with the corresponding artifact, then combined with runtime registration, bytecode behavior, payload evidence, and disk consistency.
-8. **Classification and reporting** — results include a behavior score, memory-risk assessment, finding category, and a profile when the evidence is sufficiently stable.
-9. **Completion and cleanup**
-
-No individual interface, annotation, class name, or CodeSource result is intended to prove maliciousness on its own. Reporting is based on correlated evidence.
-
-## Supported Runtime Environments
-
-Runtime registration recovery currently covers:
-
-| Environment | Runtime entries and relationships |
+| Container / Framework | Runtime Entries Discovered |
 | --- | --- |
-| Apache Tomcat | Filter, Servlet, Listener, Valve, JSR 356 WebSocket endpoint, HTTP UpgradeProtocol |
-| TongWeb | Tomcat-compatible Filter, Servlet, Listener, Valve and WebSocket paths under supported TongWeb package structures, plus application contexts and mappings |
-| Eclipse Jetty | Filter, Servlet, Listener, JSR 356 WebSocket endpoint, `HttpConfiguration.Customizer` |
-| Undertow | Filter, Servlet and Listener |
-| WebLogic | Filter, Servlet and Listener |
-| Spring MVC | HandlerInterceptor, Controller/handler method, handler map, request handler, and Spring WebSocket |
-| Spring WebFlux | WebFilter, WebHandler, controller/handler method, handler map, and servlet-adapter chains |
-| Netty / Reactor Netty | Handler and Reactor Netty PipelineConfigurer |
+| **Apache Tomcat** | `Filter`, `Servlet`, `Listener`, `Valve`, `ProxyValve` (including unwrapped delegate targets), JSR 356 `WebSocket`, Connector `UpgradeProtocol` |
+| **TongWeb** | Tomcat/Thor/Container-compatible `Filter`, `Servlet`, `Listener`, `Valve`, `ProxyValve`, `WebSocket`, `UpgradeProtocol` |
+| **Eclipse Jetty (9–12)** | `Server` handler tree (including custom `AbstractHandler` delegate wrappers), `ee8`/`ee9`/`ee10`/`ee11` `Filter`, `Servlet`, `Listener`, `HttpConfiguration.Customizer`, JSR 356 & native `WebSocketMappings` |
+| **Undertow** | `HttpHandler` chain, native `WebSocketProtocolHandshakeHandler` callbacks, `Deployment` `Filter`, `Servlet`, `Listener` |
+| **Spring MVC** | `HandlerInterceptor`, `Controller` / `HandlerMethod`, `HandlerMapping` maps, Spring `WebSocketHandler` |
+| **Spring WebFlux** | `WebFilter`, `WebHandler`, `WebExceptionHandler`, `HandlerFunction`, `HandlerFilterFunction`, Reactive `WebSocketHandler`, `DispatcherHandler` mappings |
+| **Netty / Reactor Netty / XXL-Job** | `ChannelPipeline` handlers (NIO & Linux Epoll), `ChannelInitializer` / `ServerBootstrapAcceptor` child handlers, `ChannelPipelineConfigurer` |
+| **Struts2** | `Dispatcher` -> `ActionConfig` mappings (both `xwork2` and Struts 7 `org.apache.struts2`) |
+| **Enterprise Servlet Containers** | **WebLogic**, **BES**, **GlassFish / Payara / InforSuite**, **Resin**, **Apusic**, **WebSphere / OpenLiberty** (`Filter`, `Servlet`, `Listener`, and Catalina-style `Valve`) |
+| **Other Class/Bytecode Entries** | Apache/Alibaba Dubbo `Filter`, JSP-generated classes, `ClassFileTransformer` injectors |
 
-## Supported Entry and Behavior Types
+### 2. Agent Injection & Bytecode Integrity Matrix
 
-JavaShellRadar currently recognizes or prioritizes the following classes of entry points and malicious behavior:
+Protected request-path classes (`ApplicationFilterChain`, `StandardContextValve`, `DispatcherServlet`, Jetty/Undertow/TongWeb/BES/Apusic/WebSphere hook targets) are audited directly from live JVM memory via a bundled C99 JVMTI probe (`GetBytecodes` + `GetConstantPool`) without calling `retransformClasses`.
 
-- `javax.servlet` and `jakarta.servlet` Filter, Servlet, FilterChain, request/context Listener, and JSP-generated classes.
-- Tomcat and TongWeb Valve implementations and proxy-wrapped container components.
-- Spring MVC Controller, REST mapping, HandlerInterceptor, HandlerAdapter, HttpRequestHandler, handler mappings, and Spring WebSocket handlers.
-- Spring WebFlux WebFilter, WebHandler, HandlerFunction, annotated handler methods, and Reactor Netty forwarding chains.
-- JSR 356 `Endpoint`, `@ServerEndpoint`, message handlers, and registered WebSocket endpoints.
-- Netty ChannelHandler, inbound/outbound handler, pipeline hook, and Reactor Netty pipeline configurer.
-- Jetty Handler and `HttpConfiguration.Customizer`; Undertow HttpHandler.
-- Struts2 Action and convention annotations.
-- Apache Dubbo and Alibaba Dubbo Filter, service annotation, and exporter-listener entry points.
-- Resin request-path hook targets and WebSocket listeners, plus Grizzly filter-chain entries at class/bytecode level.
-- Command shells, encrypted dynamic-loader shells, embedded Java class payloads, agent-based hooks and injectors, generic dynamic class loaders, deserialization paths, script execution, and socket/proxy tunnels.
-- Behavioral profiles for Godzilla-like, Behinder-like, AntSword-like, NeoreGeorg-like, suo5-style servlet/WebFlux/WebSocket tunnels, WebSocket command shells, JSP payload injectors, and related loader helpers when sufficient evidence is present.
+| Scenario | Behavior |
+| --- | --- |
+| **Mode A** (resident `ClassFileTransformer`) | Full-JVM `InstrumentationImpl` walk locates third-party transformers (even in separate agents); JVMTI probe inspects tampered host without re-triggering the attacker's `transform()` callback; Pass-2 automatically captures and scans external POJO helper classes. |
+| **Mode B** (one-shot transformer removed after hook) | Detected directly from live JVMTI bytecodes **without reverting the live hook** (no false negative, no evidence destruction). |
+| **Mode C** (direct `redefineClasses`) | Detected via live vs. on-disk normalized instruction diff and short-circuit/inline-sink inspection. |
+| **Mode D** (poisoned on-disk JAR) | On-disk class bytes are independently scanned for hooks/sinks; reported in primary findings as `disk-poisoned-agent-hook` (never demoted to disk-backed risk or score-capped) with an offline package-replacement warning. |
+| **Legitimate APM / RASP Coexistence** | On-disk verified agents (SkyWalking, OpenTelemetry, Pinpoint, OpenRASP, JRASP, JaCoCo, Datadog, Elastic, NewRelic, ByteBuddy, etc.) are recorded as `KNOWN_BENIGN_APM` / `BENIGN_APM_INSTRUMENTED` in the Agent audit section with zero false positives in the primary findings table. In-memory spoofed APM package names without a disk entry are still flagged. |
 
-This list describes detection coverage, not a claim that every version of every product exposes identical runtime metadata.
+Bundled native JVMTI probe binaries cover `windows-x86_64`, `linux-x86_64`, and `linux-aarch64` (GLIBC 2.17+). On other platforms, JavaShellRadar falls back to `retransformClasses` and explicitly marks `bytecodeCaptureMethod="retransform-fallback"` along with the Mode B caveat in reports.
+
+### 3. Anti-Evasion, Disk Verification & Profiling
+
+- **Obfuscation & Evasion Rules** (gated to memory-only or disk-mismatched classes to avoid business noise): `<clinit>` AES constant decryption, dense XOR string decoding, control-flow flattening (multi-switch + XOR), custom `invokedynamic` bootstrap methods, illegal/invisible/confusable identifiers, and spoofed `$$Lambda$` / `$Proxy` class names (distinguished from genuine JVM hidden Lambdas via `Class.isHidden()` and `isModifiableClass()`).
+- **Behavior & Tunnel Rules**: Command execution (`Runtime.exec`, `ProcessBuilder`, `ProcessImpl.forkAndExec` reflection), `Unsafe` reflection, dynamic class definition, script/EL/SpEL engines, deserialization, `Suo5` / `Suo5 v2` streaming proxies, `ProxyHttp` socket tunnels, WebSocket command shells and tunnels.
+- **Disk & Framework Accuracy**: Supports Spring Boot 3.2+/4.x `jar:nested:` archives, Multi-Release JARs (`META-INF/versions/<ver>/`), bounded nested archive indexing, ASM semantic bytecode normalization (filtering HotSpot `JvmtiClassFileReconstituter` metadata drift on JDK 11–25+), and host-class verification for genuine hidden Lambdas / SpringCGLIB proxies.
+- **Bytecode-First Profiling**: Classifies Godzilla, Behinder, AntSword, NeoreGeorg, Suo5/Suo5 v2, WebSocket shells/proxies, JSP loaders, and Agent hooks from bytecode evidence first, using CFR decompiled source as enrichment when available.
 
 ## Build
 
-JavaShellRadar is built with Maven and targets Java 6 bytecode for broad incident-response compatibility. Building with JDK 8 is recommended.
+Main modules compile to **Java 6 bytecode** (`detector-core`, `agent`, `cli`), and the test suite compiles at Java 8. Build with **JDK 8**:
 
 ```bash
-cd JavaShellRadar
-mvn package
+mvn clean package
 ```
 
-In an offline development environment with dependencies already cached:
+Offline build (with dependencies cached in `~/.m2`):
 
 ```bash
-mvn -o package
+mvn -o clean package
 ```
 
-The runnable jar is generated at:
+Output JARs:
 
-```text
-JavaShellRadar/cli/target/javashellradar.jar
-```
+- Standalone CLI (bundles `agent.jar` + native probes): `cli/target/javashellradar.jar`
+- Standalone Agent JAR: `agent/target/agent.jar`
 
 ## Usage
 
-Scan a target JVM by PID:
+Run with the same JDK major version as the target JVM (JDK 8, 11, 17, 21+; no `--add-opens` needed):
 
 ```bash
-java -jar JavaShellRadar/cli/target/javashellradar.jar -p <pid>
+java -jar cli/target/javashellradar.jar -p <pid>
 ```
 
-Useful options:
+Interactive PID selection (when `jps` is available):
+
+```bash
+java -jar cli/target/javashellradar.jar
+```
+
+### CLI Options
 
 ```text
--p, --pid <pid>                 target JVM process id
--c, --class <regex>             only scan classes matching the regex
---threshold <score>             minimum score to report, default 30
---bytecode-threshold <score>    minimum outlook score to run bytecode detectors, default 10
---class-budget-ms <ms>          soft scan budget per class, default 50
---payload-sweep <priority|all>  payload constant sweep mode, default priority
---bytecode-batch-size <count>   classes per bytecode capture batch, default 64
---attach-timeout-sec <seconds>  attach handshake timeout, default 300, 0 disables timeout
---scan-timeout-sec <seconds>    end-to-end scan timeout, default 300, 0 disables timeout
---scan-mode <standard|deep>     bytecode candidate strategy, default standard
---deep                          shorthand for --scan-mode deep
---deep-confirm-threshold <n>    ask before deep mode captures more than n classes, default 512
---deep-force                    skip the deep candidate-count confirmation
---json <true|false>             write result.json, default true
---incremental                   experimental local-cache status marking
+-p, --pid <pid>                 Target JVM PID
+-c, --class <pattern>           Scan a specific class name or wildcard pattern
+--threshold <score>             Minimum score to report (default: 30)
+--bytecode-threshold <score>    Minimum outlook score to capture bytecode (default: 10)
+--bytecode-batch-size <count>   Classes per retransform batch (default: 64)
+--class-budget-ms <ms>          Soft time budget per class (default: 50)
+--payload-sweep <priority|all>  Payload constant sweep scope (default: priority)
+--scan-mode <standard|deep>     Candidate strategy (default: standard)
+--deep                          Shorthand for --scan-mode deep
+--deep-confirm-threshold <n>    Confirm before deep mode captures > n classes (default: 512, 0 disables)
+--deep-force                    Skip deep candidate-count confirmation
+--no-agent-walk                 Skip full-JVM InstrumentationImpl / JVMTI heap walk on very large heaps
+--fail-on-finding               Exit with code 2 if primary findings or tampered agent hosts are detected
+--attach-timeout-sec <sec>      Attach handshake timeout (default: 300, 0 disables)
+--scan-timeout-sec <sec>        Global scan timeout (default: 300, 0 disables)
+--json <true|false>             Write result.json (default: true)
+--incremental                   Mark findings as new/known against cache.json (experimental)
 ```
 
-## Scan Modes
+### Scan Modes
 
-`standard` is the default for routine production scans. It uses the initial class and runtime assessment to keep bytecode capture focused and predictable.
+- `standard` (default): Covers all protected `AgentHookTargets`, all memory-only runtime-registered components, up to 256 disk-backed registered components, suspicious transformers, high-value entry shapes, and classes exceeding `--bytecode-threshold`.
+- `deep`: Expands analysis to remaining runtime components, missing/modified disk artifacts, unusual class loaders, and disk pre-filtered risky classes. Prompts before exceeding `--deep-confirm-threshold` unless `--deep-force` is set.
 
-`deep` broadens candidate analysis for protected framework hooks, high-value runtime components, missing or changed CodeSource artifacts, unexpected application class loaders, and risky disk bytecode. Large Controller or Servlet sets are first inspected from disk where possible, limiting unnecessary retransformation of ordinary business classes.
+## Output Structure
 
-If the planned deep capture count exceeds `--deep-confirm-threshold`, an interactive CLI asks whether to continue. Non-interactive execution rejects the oversized scan safely unless `--deep-force` is supplied or the threshold is explicitly raised. The threshold is a confirmation boundary, not a truncation limit.
-
-## Output
-
-Each scan is written to a separate directory:
+Each run writes to an isolated directory next to the JAR:
 
 ```text
-.javashellradar/runs/<timestamp>_pid<pid>_<class-filter>_<random>/
+.javashellradar/runs/<timestamp>_pid<pid>_<process>_<id>/
+├── result.md                   # Summary + Agent/Transformer Audit + Primary/App-Risk tables + details
+├── result.txt                  # Terminal-safe plain-text report (ANSI/control chars escaped)
+├── result.json                 # Strict RFC 8259 JSON (protocolVersion: 2, includes agentAudit & grouping)
+├── scan-status.properties      # Terminal state (completed/failed/timed_out/cancelled/busy) + counts
+├── progress.log                # UTF-8 timestamped progress stream
+├── class/                      # Captured .class bytecode (indexed by identityHashCode)
+├── java/                       # UTF-8 CFR decompiled source
+└── logs/
+    ├── javashellradar.log
+    ├── allLoadedClasses.txt
+    ├── registeredTransformers.txt
+    ├── runtimeComponents.txt
+    ├── runtimeDiscovery.txt
+    └── bytecodeCapture.log
 ```
 
-Common artifacts include:
+Findings are split into two sections:
+- **Primary findings**: fileless memory shells, tampered live classes, Mode D disk-poisoned agent hooks (`disk-poisoned-agent-hook`), custom-`indy`/spoofed-name evasions, high-confidence JSP webshells, and active runtime hooks with strong malicious behavior.
+- **Disk-backed application risks**: classes whose live bytecode matches the local archive on disk (such as legitimate admin/script features or disk-backed injectors), kept separate so operators can triage memory threats first.
 
-- `result.md`, `result.txt`, and `result.json` findings.
-- Captured `.class` files and decompiled Java source.
-- Runtime component and transformer inventories.
-- Bytecode capture and CodeSource diagnostics.
-- `scan-status.properties`, which records `completed`, `failed`, `timed_out`, `cancelled`, `busy`, or the temporary `confirmation_required` state.
-- `cache.json`, the scan fingerprint cache; cross-run incremental status marking remains experimental.
+## Scope & Boundaries
 
-The Markdown report separates memory threats and active runtime hooks from disk-backed application risks. Behavior severity and memory-risk confidence are shown independently so a dangerous but legitimate disk-backed business function is not presented as equivalent to a fileless memory shell.
-
-## Limitations
-
-- JavaShellRadar inspects classes already loaded in the target JVM; it does not replace filesystem webshell scanning. A JSP that has never been requested or compiled may not yet exist as a loaded class and therefore will not appear in the results.
-- Runtime registration recovery is best-effort and can vary with container versions, vendor patches, module access, and application topology.
-- If an attacker modifies an already loaded class with a retransformation-capable Transformer and removes that Transformer before scanning, the retransformation used by JavaShellRadar to capture bytecode may expose only the pre-modification baseline and restore the target method body to that baseline. This can lose the modification evidence and change the current runtime state; the behavior was reproduced on JDK 8, 11, 17, and 25.
-- JavaShellRadar reports evidence and artifacts; containment, removal, and application repair remain operator actions.
+- **Read-only forensics**: JavaShellRadar only collects evidence and writes reports. Quarantine, unloading, and remediation stay with the operator.
+- **Loaded classes only**: Uncompiled JSPs or unreferenced classes on disk that have never been loaded by the JVM are outside runtime scan scope.
+- **Fallback mode**: On platforms without a bundled native JVMTI library (for example macOS), bytecode capture falls back to `retransformClasses`; in fallback mode, a transient Mode B hook may be reverted during capture. Check `bytecodeCaptureMethod` in `result.json` or the Agent Audit section of `result.md`.
+- **Same-architecture / same-user attach**: Standard JVM Attach API rules apply (run under the target JVM's OS user, matching architecture and compatible JDK version).
 
 ## Credits
 
-JavaShellRadar builds on ideas and code paths from Arthas and copagent, together with practical experience from RASP-style runtime analysis. It uses ASM for bytecode inspection and CFR for decompilation.
+Built with ASM and CFR, informed by JVM Attach / instrumentation tooling patterns from Arthas and copagent.

@@ -2,153 +2,143 @@
 
 简体中文 | [English](README.md)
 
-JavaShellRadar 是一个独立的 JVM 运行时扫描工具，用于发现 Java 内存马、恶意请求链路 Hook 和高风险 Web 入口。它会 Attach 到正在运行的 JVM，将已加载类与容器中的实时注册关系关联起来，对筛选后的类进行字节码检查和 CodeSource 一致性验证，并输出适合事件响应和人工研判的完整证据。
+JavaShellRadar 是一个独立、纯只读的 JVM 运行时内存马扫描工具。无需预先部署 Agent，也不依赖 Arthas，单 JAR Attach 到目标 Java 进程即可关联容器实时注册表、全 JVM `Instrumentation` 状态、运行态字节码行为与磁盘 `CodeSource` 一致性，输出便于应急排查和人工复核的取证报告。
 
-JavaShellRadar 只进行扫描，不会卸载类、删除组件或修改容器状态。
+工具全程只读，不会卸载类、修改方法字节码、移除容器组件或变更目标进程状态。
 
-## 主要能力
+## 能力矩阵
 
-- Attach 到运行中的 JVM 并检查已经加载的类。
-- 在运行时结构允许安全访问时，读取 Filter、Servlet、Listener、Valve、WebSocket、Spring MVC/WebFlux、Jetty、Undertow、WebLogic、Netty 和 Reactor Netty 等组件注册关系。
-- 综合类结构、注解、ClassLoader、CodeSource、运行时注册、字节码行为、载荷常量以及关键请求链路完整性，不依赖单一特征下结论。
-- 将捕获的内存字节码与对应磁盘文件进行一致性验证，区分内存威胁和磁盘一致的应用风险。
-- 提供适合日常生产扫描的快速 `standard` 模式，以及需要主动启用、覆盖范围更广的 `deep` 模式。
-- 使用 Attach 超时、全局扫描超时、单任务锁、分批 Retransform、中断检查和终态文件保护生产环境稳定性。
-- 输出 Markdown、文本和 JSON 报告，同时保留 Class 文件、反编译源码、运行时组件清单和诊断信息。
+### 1. 容器与框架运行时发现
 
-## 检测流程
+扫描器在不触发组件懒加载的前提下读取运行时注册表，并在 JDK 17/21+ 下通过 JNI 穿透线程任务字段（零 `--add-opens` 依赖）。
 
-一个类从扫描开始到进入报告，主要会经过以下阶段：
-
-1. **Attach 与任务隔离**——CLI 为本次扫描创建独立输出目录并加载 Agent。
-2. **运行时发现**——JavaShellRadar 枚举 JVM 已加载类，并先判断当前实际存在的容器或框架，启动相关的运行时扫描阶段。
-3. **类的初步判断**——对每个符合条件的类检查继承关系、接口、注解、类名与包名特征、ClassLoader、CodeSource、运行时角色等低成本信号。
-4. **候选规划**——`standard` 模式根据初步判断阶段的结果选择需要捕获字节码的类；`deep` 模式还会关注入口、重要框架类、缺失或发生变化的 CodeSource、异常应用 ClassLoader。
-5. **受控字节码捕获**——候选类按限定批次执行 Retransform。
-6. **字节码与载荷分析**——检查危险调用链、命令或脚本执行、动态类定义、反射、请求对象访问、代理与隧道行为、反序列化、内嵌 Class 载荷、加密与编码阶段，以及关键请求链路是否被 Agent 修改。
-7. **CodeSource 验证与证据组合**——如果类具有可用的磁盘来源，会将内存中的表示与对应文件进行比较，然后综合运行时注册、字节码行为、载荷证据和磁盘一致性。
-8. **分类与报告**——结果会包含行为分、内存风险判断、发现分类，以及在特征足够稳定时给出的类型画像。
-9. **结束与清理**
-
-单独的接口、注解、类名或 CodeSource 结果都不应被视为恶意结论，报告来自多维证据组合。
-
-## 支持的运行环境
-
-当前可以恢复以下运行时注册关系：
-
-| 环境 | 运行时入口与关联 |
+| 容器 / 框架 | 支持发现的运行时挂载点 |
 | --- | --- |
-| Apache Tomcat | Filter、Servlet、Listener、Valve、JSR 356 WebSocket Endpoint、HTTP UpgradeProtocol |
-| TongWeb | 支持的 TongWeb 包结构下与 Tomcat 兼容的 Filter、Servlet、Listener、Valve、WebSocket、应用 Context 和映射关系 |
-| Eclipse Jetty | Filter、Servlet、Listener、JSR 356 WebSocket Endpoint、`HttpConfiguration.Customizer` |
-| Undertow | Filter、Servlet、Listener |
-| WebLogic | Filter、Servlet、Listener |
-| Spring MVC | HandlerInterceptor、Controller/HandlerMethod、HandlerMap、RequestHandler 和 Spring WebSocket |
-| Spring WebFlux | WebFilter、WebHandler、Controller/HandlerMethod、HandlerMap 和 Servlet Adapter 链路 |
-| Netty / Reactor Netty | Handler、Reactor Netty PipelineConfigurer |
+| **Apache Tomcat** | `Filter`、`Servlet`、`Listener`、`Valve`、`ProxyValve`（含代理底层目标类解包）、JSR 356 `WebSocket`、Connector `UpgradeProtocol` |
+| **TongWeb（东方通）** | 兼容 Tomcat / Thor / Container 包结构的 `Filter`、`Servlet`、`Listener`、`Valve`、`ProxyValve`、`WebSocket`、`UpgradeProtocol` |
+| **Eclipse Jetty（9–12）** | `Server` Handler 链（含穿透 `AbstractHandler` 自定义包装字段）、`ee8`/`ee9`/`ee10`/`ee11` `Filter` / `Servlet` / `Listener`、`HttpConfiguration.Customizer`、JSR 356 及原生 `WebSocketMappings` |
+| **Undertow** | 顶层 `HttpHandler` 链、原生 `WebSocketProtocolHandshakeHandler` 回调、`Deployment` 中的 `Filter` / `Servlet` / `Listener` |
+| **Spring MVC** | `HandlerInterceptor`、`Controller` / `HandlerMethod`、`HandlerMapping` 映射表、Spring `WebSocketHandler` |
+| **Spring WebFlux** | `WebFilter`、`WebHandler`、`WebExceptionHandler`、`HandlerFunction`、`HandlerFilterFunction`、Reactive `WebSocketHandler`、`DispatcherHandler` 映射 |
+| **Netty / Reactor Netty / XXL-Job** | `ChannelPipeline` 处理器（覆盖 NIO 与 Linux Epoll）、`ChannelInitializer` / `ServerBootstrapAcceptor` 子处理器、`ChannelPipelineConfigurer` |
+| **Struts2** | `Dispatcher` -> `ActionConfig` 映射（兼容传统 `xwork2` 与 Struts 7 `org.apache.struts2`） |
+| **企业级 Servlet 容器** | **WebLogic**、**宝兰德 BES**、**GlassFish / Payara / 中创 InforSuite**、**Resin**、**金蝶 Apusic**、**WebSphere / OpenLiberty**（`Filter`、`Servlet`、`Listener` 及 Catalina 系 `Valve`） |
+| **其他类与字节码入口** | Apache / Alibaba Dubbo `Filter`、JSP 编译类、`ClassFileTransformer` 注入器 |
 
-## 支持的入口和行为类型
+### 2. Agent 型内存马与字节码完整性（Mode A / B / C / D）
 
-JavaShellRadar 当前能够识别或优先检查以下入口类型和恶意行为：
+对受保护的请求链路宿主类（`ApplicationFilterChain`、`StandardContextValve`、`DispatcherServlet` 以及 Jetty / Undertow / TongWeb / BES / Apusic / WebSphere 等关键分发类），默认通过内置 C99 JVMTI 只读探针（`GetBytecodes` + `GetConstantPool`）直接核验运行态字节码，**全程不触发 `retransformClasses`**。
 
-- `javax.servlet` 与 `jakarta.servlet` Filter、Servlet、FilterChain、请求/Context Listener，以及 JSP 编译类。
-- Tomcat 和 TongWeb Valve，以及被代理对象包装的容器组件。
-- Spring MVC Controller、REST Mapping、HandlerInterceptor、HandlerAdapter、HttpRequestHandler、HandlerMapping 和 Spring WebSocket Handler。
-- Spring WebFlux WebFilter、WebHandler、HandlerFunction、注解 HandlerMethod，以及 Reactor Netty 转发链路。
-- JSR 356 `Endpoint`、`@ServerEndpoint`、MessageHandler 和已注册的 WebSocket Endpoint。
-- Netty ChannelHandler、Inbound/Outbound Handler、Pipeline Hook 和 Reactor Netty PipelineConfigurer。
-- Jetty Handler、`HttpConfiguration.Customizer`，以及 Undertow HttpHandler。
-- Struts2 Action 与 Convention 注解入口。
-- Apache Dubbo 和 Alibaba Dubbo Filter、服务注解及 ExporterListener 入口。
-- Resin 请求链路 Hook 目标、WebSocket Listener，以及 Grizzly FilterChain 类型的类结构与字节码检测。
-- 命令执行 Shell、加密动态加载 Shell、内嵌 Java Class 载荷、Agent 型 Hook 与注入器、通用动态类加载器、反序列化链路、脚本执行和 Socket/代理隧道。
-- 在证据充分时，对 Godzilla、Behinder、AntSword、NeoreGeorg、suo5 Servlet/WebFlux/WebSocket 隧道、WebSocket 命令 Shell、JSP 载荷注入器及其辅助加载器进行行为画像。
+| 场景 | 检测行为与边界 |
+| --- | --- |
+| **Mode A（常驻 `ClassFileTransformer`）** | 全 JVM `InstrumentationImpl` 盘点可看到其他 Agent 注册的 Transformer；JVMTI 只读核验不会二次触发攻击者 `transform()` 回调；Pass-2 自动追扫 Hook 引用的外部 POJO Helper 类。 |
+| **Mode B（改完即注销 Transformer）** | 直接从运行态 JVMTI 字节码检出篡改，**不会将内存 Hook 复原为磁盘基线**（避免漏报和破坏现场证据）。 |
+| **Mode C（直接 `redefineClasses`）** | 通过运行态与磁盘规范化指令比对及短路/内联高危 Sink 扫描检出。 |
+| **Mode D（磁盘 JAR 投毒）** | 独立扫描磁盘归档内对应类的字节码；命中后归类为 `disk-poisoned-agent-hook` 置顶于主报告（不降级、不截断分值），并提示磁盘归档不可信、需离线替换完整包。 |
+| **合法 APM / RASP 共存** | 覆盖 SkyWalking、OpenTelemetry、Pinpoint、OpenRASP、JRASP、JaCoCo、Datadog、Elastic、NewRelic、ByteBuddy 等主流 Agent。强制校验 Transformer 存在真实磁盘落盘（`DiskEntryPresence.FOUND`），合法插桩归入 Agent 审计区 `BENIGN_APM_INSTRUMENTED`，主报告零误报；内存伪造同名包仍会被检出。 |
 
-以上列表表示检测覆盖范围，并不意味着所有产品版本都能提供完全一致的运行时元数据。
+预编译原生 JVMTI 探针覆盖 `windows-x86_64`、`linux-x86_64`、`linux-aarch64`（GLIBC 2.17+）。在暂未提供原生探针的平台（如 macOS）上会自动降级为 `retransformClasses`，并在报告中显式标记 `bytecodeCaptureMethod="retransform-fallback"` 及 Mode B 风险边界。
+
+### 3. 反混淆、磁盘一致校验与行为画像
+
+- **反混淆与伪装检测**（严格限定仅对无 `CodeSource` 或内存-磁盘失配类生效，避免业务误报）：`<clinit>` AES 常量解密、密集 XOR 常量还原、多 `switch` 控制流平坦化、自定义 `invokedynamic` 引导方法、控制字符/保留字/不可见混淆类名，以及伪造 `$$Lambda$` / `$Proxy` 类名（结合 `Class.isHidden()` 与 `isModifiableClass()` 区分真 JVM 隐藏 Lambda）。
+- **行为与隧道检测**：命令执行（`Runtime.exec`、`ProcessBuilder`、反射 `ProcessImpl.forkAndExec`）、反射访问 `Unsafe`、动态 `defineClass`、脚本/表达式引擎、反序列化、`Suo5` / `Suo5 v2` 流式代理、`ProxyHttp` Socket 隧道、WebSocket 命令马与代理。
+- **现代框架与 JDK 适配**：完整支持 Spring Boot 3.2+/4.x `jar:nested:` 嵌套归档、Multi-Release JAR（`META-INF/versions/<ver>/`）、有界归档索引缓存、ASM 语义级字节码归一化（消除 JDK 11–25+ `JvmtiClassFileReconstituter` 元数据漂移误报），以及真隐藏 Lambda / SpringCGLIB 宿主核验。
+- **字节码优先画像**：优先根据字节码和规则证据判定 Godzilla、Behinder、AntSword、NeoreGeorg、Suo5/Suo5 v2、WebSocket 马/代理、JSP 载荷加载器、Agent Hook 等类型，CFR 反编译失败或强混淆场景下不退化为 `unknown`。
 
 ## 构建
 
-JavaShellRadar 使用 Maven 构建，并以 Java 6 字节码为目标，以便兼容更广泛的应急响应环境。推荐使用 JDK 8 构建。
+主代码模块（`detector-core`、`agent`、`cli`）编译目标为 **Java 6 字节码**，测试代码为 Java 8，建议使用 **JDK 8** 构建：
 
 ```bash
-cd JavaShellRadar
-mvn package
+mvn clean package
 ```
 
-依赖已经缓存的离线开发环境可以使用：
+本地已有 Maven 依赖缓存时可离线构建：
 
 ```bash
-mvn -o package
+mvn -o clean package
 ```
 
-可执行 Jar 生成在：
+构建产物：
 
-```text
-JavaShellRadar/cli/target/javashellradar.jar
-```
+- 独立 CLI（内嵌 `agent.jar` 与三平台原生探针）：`cli/target/javashellradar.jar`
+- 独立 Agent：`agent/target/agent.jar`
 
 ## 使用方法
 
-根据 PID 扫描目标 JVM：
+使用与目标 JVM 主版本一致的 JDK 运行（已在 JDK 8 / 17 / 21 实测，无需 `--add-opens`）：
 
 ```bash
-java -jar JavaShellRadar/cli/target/javashellradar.jar -p <pid>
+java -jar cli/target/javashellradar.jar -p <pid>
 ```
 
-常用参数：
+在 `jps` 可用环境下也可交互选择进程：
+
+```bash
+java -jar cli/target/javashellradar.jar
+```
+
+### 常用参数
 
 ```text
 -p, --pid <pid>                 目标 JVM 进程 ID
--c, --class <regex>             仅扫描匹配正则的类
---threshold <score>             进入报告的最低分，默认 30
---bytecode-threshold <score>    进入字节码检测的外观分阈值，默认 10
---class-budget-ms <ms>          单类软时间预算，默认 50
---payload-sweep <priority|all>  载荷常量扫描模式，默认 priority
---bytecode-batch-size <count>   每批捕获字节码的类数量，默认 64
---attach-timeout-sec <seconds>  Attach 握手超时，默认 300；0 表示禁用
---scan-timeout-sec <seconds>    完整扫描超时，默认 300；0 表示禁用
---scan-mode <standard|deep>     字节码候选策略，默认 standard
+-c, --class <pattern>           仅扫描指定类名或通配符模式
+--threshold <score>             进入报告的最低分（默认 30）
+--bytecode-threshold <score>    进入字节码分析的外观分阈值（默认 10）
+--bytecode-batch-size <count>   每批 Retransform 捕获的类数量（默认 64）
+--class-budget-ms <ms>          单类软耗时预算，单位毫秒（默认 50）
+--payload-sweep <priority|all>  载荷常量扫描范围（默认 priority）
+--scan-mode <standard|deep>     候选规划策略（默认 standard）
 --deep                          --scan-mode deep 的简写
---deep-confirm-threshold <n>    Deep 候选超过该数量时询问，默认 512
---deep-force                    跳过 Deep 候选数量确认
---json <true|false>             是否写入 result.json，默认 true
---incremental                   实验性的本地缓存状态标记
+--deep-confirm-threshold <n>    Deep 候选数超过该阈值时请求确认（默认 512，0 表示禁用）
+--deep-force                    跳过 Deep 候选数交互确认
+--no-agent-walk                 跳过全 JVM InstrumentationImpl / JVMTI 堆实例遍历（适用于超大堆）
+--fail-on-finding               检出主报告威胁或被篡改宿主类时以退出码 2 结束（便于 CI/巡检集成）
+--attach-timeout-sec <sec>      Attach 握手超时秒数（默认 300，0 表示禁用）
+--scan-timeout-sec <sec>        全局扫描超时秒数（默认 300，0 表示禁用）
+--json <true|false>             是否输出 result.json（默认 true）
+--incremental                   基于 cache.json 标记 new/known 状态（实验性）
 ```
 
-## 扫描模式
+### 扫描模式说明
 
-`standard` 是日常生产扫描的默认模式。它根据类的初步特征和运行时关系控制字节码捕获范围，使扫描耗时更加稳定、可预测。
+- `standard`（默认）：覆盖全部受保护 `AgentHookTargets`、全部无磁盘运行时注册组件、最多 256 个磁盘注册组件、可疑无磁盘 Transformer、高危入口接口形态以及超过 `--bytecode-threshold` 的类，兼顾速度与覆盖率。
+- `deep`：额外对剩余运行时组件做磁盘预筛，并纳入磁盘缺失/变更类、异常应用 ClassLoader 及含高危磁盘字节码的类；超出 `--deep-confirm-threshold` 时会暂停确认（非交互模式需传 `--deep-force`）。
 
-`deep` 会扩大候选范围，进一步检查受保护的框架请求链路、高价值运行时组件、缺失或变化的 CodeSource、异常应用 ClassLoader 和包含高风险行为的磁盘字节码。对于数量较多的 Controller 或 Servlet，会优先使用磁盘字节码预筛选，减少对普通业务类的不必要 Retransform。
+## 输出产物
 
-如果 Deep 模式计划捕获的类数量超过 `--deep-confirm-threshold`，交互式 CLI 会询问是否继续。非交互执行会安全拒绝过大的扫描，除非使用 `--deep-force` 或显式提高阈值。该阈值只是确认边界，不会截断扫描结果。
-
-## 输出内容
-
-每次扫描都会写入独立目录：
+每次扫描在 JAR 同级 `.javashellradar/runs/` 下生成独立目录：
 
 ```text
-.javashellradar/runs/<timestamp>_pid<pid>_<class-filter>_<random>/
+.javashellradar/runs/<timestamp>_pid<pid>_<process>_<id>/
+├── result.md                   # 扫描摘要 + Agent/Transformer 审计摘要 + 主报告/应用风险双表 + 详情
+├── result.txt                  # 终端安全纯文本报告（已转义 ANSI 与控制字符）
+├── result.json                 # 严格 RFC 8259 JSON（protocolVersion: 2，含 agentAudit 与分组字段）
+├── scan-status.properties      # 终态（completed/failed/timed_out/cancelled/busy）与核心统计计数
+├── progress.log                # UTF-8 实时进度日志
+├── class/                      # 捕获的 .class 字节码（按 identityHashCode 区分 Loader）
+├── java/                       # UTF-8 编码的 CFR 反编译源码
+└── logs/
+    ├── javashellradar.log
+    ├── allLoadedClasses.txt
+    ├── registeredTransformers.txt
+    ├── runtimeComponents.txt
+    ├── runtimeDiscovery.txt
+    └── bytecodeCapture.log
 ```
 
-常见文件包括：
+报告按风险性质分为两张主表：
+- **内存威胁与活动运行时入口（主报告）**：无文件内存马、内存-磁盘字节码失配类、Mode D 磁盘投毒宿主类（`disk-poisoned-agent-hook`）、自定义 `indy` / 伪造动态类名、高置信度 JSP WebShell 及带强恶意行为的活动运行时入口。
+- **磁盘一致的应用风险与注入器**：运行态字节码与本地磁盘完全一致的高危类（如业务自带脚本/管理入口或落盘注入器），与内存马分流展示，降低人工研判干扰。
 
-- `result.md`、`result.txt` 和 `result.json` 扫描结果。
-- 捕获的 `.class` 文件和反编译 Java 源码。
-- 运行时组件与 Transformer 清单。
-- 字节码捕获和 CodeSource 诊断信息。
-- `scan-status.properties`，记录 `completed`、`failed`、`timed_out`、`cancelled`、`busy`，以及临时的 `confirmation_required` 状态。
-- `cache.json` 扫描指纹缓存；跨扫描任务的增量状态标记目前仍属于实验能力。
+## 使用边界与限制
 
-Markdown 报告会将内存威胁和活动运行时入口，与磁盘一致的应用风险分开展示。行为严重程度和内存风险置信度相互独立，避免把危险但确实来自磁盘的业务功能与无文件内存马等同呈现。
-
-## 局限性
-
-- JavaShellRadar 检查目标 JVM 中已经加载的类，不能替代文件系统 WebShell 扫描。从未被请求或编译的 JSP 可能尚未形成已加载类，因此不会出现在结果中。
-- 运行时注册恢复属于尽力而为，可能受到容器版本、厂商补丁、模块访问限制和应用拓扑影响。
-- 如果攻击者通过可 Retransform 的 Transformer 修改已加载类，并在扫描前注销该 Transformer，JavaShellRadar 后续为捕获字节码而触发 Retransform 时，可能只能取得修改前的基线字节码，同时将目标方法体恢复到基线。这会导致修改证据丢失并改变当前运行状态；该现象已在 JDK 8、11、17 和 25 上复现。
-- JavaShellRadar 输出证据和分析材料，隔离、清除和应用修复仍需由操作人员完成。
+- **纯只读取证**：工具只负责发现与留证，隔离、卸载和业务修复由安全运维人员执行。
+- **仅覆盖已加载类**：从未被访问或编译加载进 JVM 的磁盘 JSP / 类文件不会出现在结果中，不能替代静态 WebShell 扫描。
+- **降级模式边界**：在无内置原生 JVMTI 库的平台上会降级为 `retransformClasses`，此时 Mode B 一次性 Hook 在捕获阶段可能被 JVM 复原；请以 `result.json` 中的 `bytecodeCaptureMethod` 字段及 `result.md` 中的审计摘要为准。
+- **Attach 权限要求**：遵循标准 JVM Attach 机制，需使用目标 JVM 同用户、同架构及兼容版本的 JDK 执行。
 
 ## 致谢
 
-JavaShellRadar 借鉴了 Arthas、copagent 的部分思路和代码路径，以及 RASP 运行时分析的实践经验。项目使用 ASM 进行字节码分析，并使用 CFR 完成反编译。
+项目使用 ASM 进行字节码分析、CFR 进行反编译，并在 JVM Attach 与运行时定位思路上参考了 Arthas 与 copagent 的实践经验。
