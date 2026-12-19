@@ -10,47 +10,35 @@ import com.rynez.javashellradar.agent.common.ScanCancelledException;
 import com.rynez.javashellradar.agent.common.ScanControl;
 import com.rynez.javashellradar.agent.common.ScanStatusWriter;
 import com.rynez.javashellradar.agent.common.WebShellProfile;
+import com.rynez.javashellradar.agent.jvmti.AgentInventoryService;
+import com.rynez.javashellradar.agent.jvmti.LiveBytecodeAnalyzer;
 import com.rynez.javashellradar.agent.utils.ClassUtils;
 import com.rynez.javashellradar.agent.utils.InstrumentationUtils;
 import com.rynez.javashellradar.agent.utils.LogUtils;
 import com.rynez.javashellradar.agent.utils.PathUtils;
 import com.rynez.javashellradar.agent.utils.SearchUtils;
+import com.rynez.javashellradar.agent.utils.TerminalTextEscaper;
+import com.rynez.javashellradar.detector.DefaultDetectorChains;
 import com.rynez.javashellradar.detector.DetectionContext;
 import com.rynez.javashellradar.detector.DetectionResult;
 import com.rynez.javashellradar.detector.DetectorChain;
 import com.rynez.javashellradar.detector.Evidence;
 import com.rynez.javashellradar.detector.agent.AgentHookTargets;
-import com.rynez.javashellradar.detector.rules.AccessorDetector;
 import com.rynez.javashellradar.detector.rules.AgentHookDetector;
-import com.rynez.javashellradar.detector.rules.AgentTransformerDetector;
 import com.rynez.javashellradar.detector.rules.AnnotationDetector;
-import com.rynez.javashellradar.detector.rules.BehaviorCombinationDetector;
-import com.rynez.javashellradar.detector.rules.ClassLoaderDetector;
 import com.rynez.javashellradar.detector.rules.ClassNameDetector;
-import com.rynez.javashellradar.detector.rules.CodeSourceVerifierDetector;
-import com.rynez.javashellradar.detector.rules.FieldAccessDetector;
-import com.rynez.javashellradar.detector.rules.InterfaceDetector;
-import com.rynez.javashellradar.detector.rules.InvokeRuleDetector;
-import com.rynez.javashellradar.detector.rules.LocationDetector;
-import com.rynez.javashellradar.detector.rules.MethodHandleDetector;
-import com.rynez.javashellradar.detector.rules.PackageNameDetector;
-import com.rynez.javashellradar.detector.rules.PayloadConstantDetector;
-import com.rynez.javashellradar.detector.rules.ProxyDetector;
-import com.rynez.javashellradar.detector.rules.SuperClassDetector;
 import com.rynez.javashellradar.detector.score.RiskScore;
 
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
-import java.lang.instrument.ClassFileTransformer;
 import java.lang.instrument.Instrumentation;
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -62,11 +50,14 @@ import java.util.Properties;
 public class Agent {
     private static final String DEEP_APPROVAL_FILE = "deep-approval.properties";
     private static final int BYTECODE_BATCH_SIZE = 64;
+    private static final int MAX_REGISTERED_ON_DISK_CANDIDATES = 256;
     private static final int TRANSFORMER_SCORE = 25;
     private static final int RETRANSFORMABLE_TRANSFORMER_SCORE = 30;
     private static final int RUNTIME_COMPONENT_SCORE = 5;
     private static final int RUNTIME_COMPONENT_NO_LOCATION_SCORE = 20;
     private static final int RUNTIME_COMPONENT_STRONG_SCORE = 25;
+    private static final int PROTOCOL_VERSION = 2;
+    private static final char[] HEX = "0123456789abcdef".toCharArray();
     private static final Object SCAN_LOCK = new Object();
     private static ScanTask activeScan;
     public static File agent_work_directory = null;
@@ -107,18 +98,22 @@ public class Agent {
         LogUtils.logit("Class scan budget(ms)       : " + options.classBudgetMs);
         LogUtils.logit("Payload sweep mode          : " + options.payloadSweep);
         LogUtils.logit("Scan mode                   : " + options.scanMode);
+        LogUtils.logit("No agent instance walk      : " + options.noAgentWalk);
         LogUtils.logit("Global scan timeout(ms)     : " + options.scanTimeoutMs);
         ScanControl.checkpoint();
 
         List<Class<?>> resultClasses = new ArrayList<Class<?>>();
         Map<Class<?>, DetectionResult> detectionResults = new LinkedHashMap<Class<?>, DetectionResult>();
         Map<Class<?>, byte[]> capturedBytecode = new LinkedHashMap<Class<?>, byte[]>();
+        Map<Class<?>, AgentInventoryService.HostHookAudit> jvmtiProbedHosts =
+                new IdentityHashMap<Class<?>, AgentInventoryService.HostHookAudit>();
         DetectorChain outlookChain = buildOutlookDetectorChain();
         DetectorChain bytecodeChain = buildBytecodeDetectorChain();
         DetectorChain agentHookChain = buildAgentHookDetectorChain();
         DetectorChain finalChain = buildFinalDetectorChain();
 
         Class<?>[] loadedClasses = ins.getAllLoadedClasses();
+        options.loadedClassCount = loadedClasses.length;
         ScanControl.checkpoint();
         LogUtils.logit("Found All Loaded Classes    : " + loadedClasses.length);
         LogUtils.progress("Loaded classes: " + loadedClasses.length);
@@ -136,22 +131,51 @@ public class Agent {
         LogUtils.logit("All Loaded Classes Name Store in : " + allLoadedClassFile.getAbsolutePath());
         LogUtils.progress("Loaded class inventory written: " + allLoadedClassFile.getAbsolutePath());
 
-        List<TransformerDescriptor> registeredTransformers = findRegisteredTransformers(ins);
-        Map<Class<?>, List<TransformerDescriptor>> transformersByClass = groupTransformersByClass(registeredTransformers);
+        LogUtils.progress("Agent and Transformer audit started");
+        AgentInventoryService.AgentAuditReport agentAudit =
+                AgentInventoryService.audit(ins, loadedClasses, !options.noAgentWalk);
+        options.jvmtiBytecodeReady = agentAudit.isJvmtiBytecodeReady();
+        options.bytecodeCaptureMethod = agentAudit.isJvmtiBytecodeReady()
+                ? "jvmti-readonly" : "retransform-fallback";
+        options.captureSideEffectBoundary = agentAudit.isJvmtiBytecodeReady()
+                ? "protected-agent-targets-jvmti-zero-retransform;other-candidates-retransform-readonly"
+                : "retransform-fallback-mode-b-hooks-may-revert-and-mode-a-callbacks-may-retrigger";
+        options.tamperedHostCount = agentAudit.getTamperedHostHooks().size();
+        options.benignApmHostCount = agentAudit.getBenignApmHostHooks().size();
+        options.suspiciousTransformerCount = agentAudit.getSuspiciousTransformers().size();
+
+        Map<Class<?>, List<AgentInventoryService.TransformerRecord>> transformersByClass =
+                groupTransformerRecordsByClass(agentAudit.getTransformers());
         File transformerFile = new File(new File(agent_work_directory, "logs"), "registeredTransformers.txt");
-        writeRegisteredTransformers(transformerFile, registeredTransformers);
-        LogUtils.logit("Registered transformers      : " + registeredTransformers.size());
+        writeRegisteredTransformers(transformerFile, agentAudit);
+        LogUtils.logit("JVMTI bytecode probe ready   : " + agentAudit.isJvmtiBytecodeReady()
+                + " (" + agentAudit.getProbeStatus() + ")");
+        LogUtils.logit("InstrumentationImpl count    : " + agentAudit.getInstrumentationCount()
+                + " (fullJvm=" + agentAudit.isFullJvmInventoryAvailable()
+                + ", walkMs=" + agentAudit.getInstanceWalkMillis() + ")");
+        LogUtils.logit("Registered transformers      : " + agentAudit.getTransformers().size()
+                + " (suspicious=" + options.suspiciousTransformerCount
+                + ", benignApm=" + agentAudit.getBenignApmTransformers().size() + ")");
+        LogUtils.logit("Protected host hooks audited : " + agentAudit.getHostHooks().size()
+                + " (tampered=" + options.tamperedHostCount
+                + ", benignApm=" + options.benignApmHostCount + ")");
         LogUtils.logit("Registered transformers file : " + transformerFile.getAbsolutePath());
-        LogUtils.progress("Registered transformers: " + registeredTransformers.size());
-        boolean inspectProtectedAgentHooks = hasRetransformableTransformer(registeredTransformers);
-        if(inspectProtectedAgentHooks){
-            LogUtils.progress("Protected agent hook inspection enabled: retransformable transformer present");
+        LogUtils.progress("Agent audit completed: capture=" + options.bytecodeCaptureMethod
+                + ", inst=" + agentAudit.getInstrumentationCount()
+                + ", transformers=" + agentAudit.getTransformers().size()
+                + " (suspicious=" + options.suspiciousTransformerCount + ")"
+                + ", hostHooks=" + agentAudit.getHostHooks().size()
+                + " (tampered=" + options.tamperedHostCount
+                + ", benignApm=" + options.benignApmHostCount + ")");
+        if(!agentAudit.isJvmtiBytecodeReady()){
+            LogUtils.progress("WARNING: JVMTI readonly probe unavailable (" + agentAudit.getProbeStatus()
+                    + "); falling back to retransformClasses (Mode B hooks may revert)");
         }
 
         LogUtils.progress("Runtime component scan started");
         Map<Class<?>, List<RuntimeComponentScanner.ComponentDescriptor>> runtimeComponentsByClass;
         try {
-            runtimeComponentsByClass = RuntimeComponentScanner.scan(loadedClasses);
+            runtimeComponentsByClass = RuntimeComponentScanner.scan(loadedClasses, !options.noAgentWalk);
         } catch (ScanCancelledException cancelled) {
             throw cancelled;
         } catch (Throwable runtimeScanError) {
@@ -171,18 +195,20 @@ public class Agent {
 
         if(name.equals("[unknown]")){
             Map<Class<?>, DetectionContext> contexts = new LinkedHashMap<Class<?>, DetectionContext>();
-            List<Class<?>> bytecodeTargets = new ArrayList<Class<?>>();
-            Set<Class<?>> protectedAgentHookTargets = new HashSet<Class<?>>();
+            Set<Class<?>> candidateSet = new LinkedHashSet<Class<?>>();
+            Set<Class<?>> protectedAgentHookTargets = new LinkedHashSet<Class<?>>();
             int scanned = 0;
+            int registeredOnDiskAdded = 0;
             DiskClassBytecodeProvider annotationBytecodeProvider = new DiskClassBytecodeProvider();
             try{
                 for(Class<?> clazz: loadedClasses){
                     ScanControl.checkpoint();
-                    scanned += 1;
                     if(isInternalAgentClass(clazz)){
                         continue;
                     }
+                    scanned += 1;
                     DetectionContext context = DetectionContext.fromClass(clazz);
+                    context.setModifiableClass(safeIsModifiable(ins, clazz));
                     DetectionResult detectionResult = outlookChain.detect(context);
                     addAnnotationEvidence(context, detectionResult, clazz, runtimeComponentsByClass.get(clazz),
                             annotationBytecodeProvider);
@@ -190,27 +216,44 @@ public class Agent {
                     addRuntimeComponentEvidence(detectionResult, runtimeComponentsByClass.get(clazz));
                     contexts.put(clazz, context);
                     detectionResults.put(clazz, detectionResult);
-                    boolean protectedAgentHook = inspectProtectedAgentHooks && AgentHookTargets.isProtectedTarget(clazz);
+                    boolean protectedAgentHook = AgentHookTargets.isProtectedTarget(clazz);
                     if(protectedAgentHook){
                         protectedAgentHookTargets.add(clazz);
                     }
-                    if(canCaptureBytecode(ins, clazz) && (shouldBytecodeScan(detectionResult, options.bytecodeThreshold)
-                            || options.isPayloadSweepAll() || protectedAgentHook)){
-                        bytecodeTargets.add(clazz);
+                    boolean registeredCandidate = false;
+                    if(runtimeComponentsByClass.containsKey(clazz) && !isPlatformClass(clazz.getName())){
+                        boolean memoryOnly = context.getLocation() == null || context.getLocation().length() == 0;
+                        if(memoryOnly){
+                            registeredCandidate = true;
+                        }else if(registeredOnDiskAdded < MAX_REGISTERED_ON_DISK_CANDIDATES){
+                            registeredCandidate = true;
+                            registeredOnDiskAdded += 1;
+                        }
+                    }
+                    boolean suspiciousTransformer = hasSuspiciousTransformer(transformersByClass.get(clazz));
+                    boolean standardCandidate = protectedAgentHook
+                            || registeredCandidate
+                            || suspiciousTransformer
+                            || shouldBytecodeScan(detectionResult, options.bytecodeThreshold)
+                            || isStandardCandidateShape(clazz)
+                            || options.isPayloadSweepAll();
+                    if(standardCandidate && (protectedAgentHook && agentAudit.isJvmtiBytecodeReady()
+                            || canCaptureBytecode(ins, clazz))){
+                        candidateSet.add(clazz);
                     }
                     if(shouldPrintProgress(scanned, loadedClasses.length)){
-                        LogUtils.progress("Outlook scan: " + scanned + "/" + loadedClasses.length + ", bytecode candidates: " + bytecodeTargets.size());
+                        LogUtils.progress("Outlook scan: " + scanned + "/" + loadedClasses.length + ", bytecode candidates: " + candidateSet.size());
                     }
                 }
             }finally{
                 annotationBytecodeProvider.close();
             }
 
+            options.scannedClassCount = scanned;
+            List<Class<?>> bytecodeTargets = new ArrayList<Class<?>>(candidateSet);
             LogUtils.logit("Prepared priority bytecode scan classes: " + bytecodeTargets.size());
-            LogUtils.progress("Outlook scan completed, bytecode candidates: " + bytecodeTargets.size());
-            if(inspectProtectedAgentHooks){
-                LogUtils.progress("Protected agent hook targets: " + protectedAgentHookTargets.size());
-            }
+            LogUtils.progress("Outlook scan completed, bytecode candidates: " + bytecodeTargets.size()
+                    + ", protected host targets: " + protectedAgentHookTargets.size());
             if(options.isDeep()){
                 long planningStarted = System.currentTimeMillis();
                 DeepCandidatePlanner.Plan plan = DeepCandidatePlanner.plan(loadedClasses, bytecodeTargets,
@@ -228,40 +271,130 @@ public class Agent {
                 options.standardCandidateCount = bytecodeTargets.size();
                 options.totalCandidateCount = bytecodeTargets.size();
                 options.additionalCandidateCount = 0;
-                options.candidatePlanSummary = "standard=" + bytecodeTargets.size();
+                options.candidatePlanSummary = "standard=" + bytecodeTargets.size()
+                        + ", protectedHooks=" + protectedAgentHookTargets.size();
             }
+
+            // Split AgentHookTargets out of retransformTargets when JVMTI readonly probe is available
+            List<Class<?>> jvmtiTargets = new ArrayList<Class<?>>();
+            List<Class<?>> retransformTargets = new ArrayList<Class<?>>();
+            for(int i = 0; i < bytecodeTargets.size(); i++){
+                Class<?> candidate = bytecodeTargets.get(i);
+                if(agentAudit.isJvmtiBytecodeReady() && AgentHookTargets.isProtectedTarget(candidate)){
+                    jvmtiTargets.add(candidate);
+                }else if(canCaptureBytecode(ins, candidate)){
+                    retransformTargets.add(candidate);
+                }
+            }
+
             DetectorChain payloadChain = buildPayloadDetectorChain();
+            Set<String> hookHelperNames = new LinkedHashSet<String>();
             long captureStarted = System.currentTimeMillis();
-            Map<Class<?>, byte[]> bytecodeByClass = captureBytecodeBatch(ins, bytecodeTargets, options.classBudgetMs, options.bytecodeBatchSize);
-            options.captureElapsedMs = System.currentTimeMillis() - captureStarted;
-            capturedBytecode.putAll(bytecodeByClass);
-            LogUtils.progress("Bytecode capture completed, captured classes: " + bytecodeByClass.size());
-            int finalized = 0;
+
+            // Pass-1a: Zero-retransform JVMTI live inspection of protected AgentHookTargets
             DiskClassBytecodeProvider diskBytecodeProvider = new DiskClassBytecodeProvider();
             try{
+                for(int i = 0; i < jvmtiTargets.size(); i++){
+                    ScanControl.checkpoint();
+                    Class<?> clazz = jvmtiTargets.get(i);
+                    DetectionContext context = contexts.get(clazz);
+                    DetectionResult detectionResult = detectionResults.get(clazz);
+                    if(context == null || detectionResult == null){
+                        continue;
+                    }
+                    try{
+                        AgentInventoryService.HostHookAudit hostAudit = agentAudit.findHostHook(clazz);
+                        if(hostAudit != null && hostAudit.getProbe() != null){
+                            jvmtiProbedHosts.put(clazz, hostAudit);
+                            detectionResult.setSha256(hostAudit.getProbe().getLiveMethodDigest());
+                            applyJvmtiProbeFindings(context, detectionResult, hostAudit, hookHelperNames);
+                        }
+                    }catch (Throwable ignored){
+                    }
+                }
+
+                // Pass-1b: Retransform bytecode capture for non-JVMTI candidates
+                Map<Class<?>, byte[]> bytecodeByClass = captureBytecodeBatch(
+                        ins, retransformTargets, options.classBudgetMs, options.bytecodeBatchSize);
+                capturedBytecode.putAll(bytecodeByClass);
+                LogUtils.progress("Bytecode capture completed, retransform captured: " + bytecodeByClass.size()
+                        + ", jvmti readonly probed: " + jvmtiProbedHosts.size());
+
+                for(Map.Entry<Class<?>, byte[]> entry: bytecodeByClass.entrySet()){
+                    ScanControl.checkpoint();
+                    Class<?> clazz = entry.getKey();
+                    byte[] bytecode = entry.getValue();
+                    DetectionContext context = contexts.get(clazz);
+                    DetectionResult detectionResult = detectionResults.get(clazz);
+                    if(context == null || detectionResult == null || bytecode == null || bytecode.length == 0){
+                        continue;
+                    }
+                    context.setBytecode(bytecode);
+                    detectionResult.setSha256(sha256(bytecode));
+                    compareCodeSourceBytecode(context, clazz, bytecode, diskBytecodeProvider);
+                    if(AgentHookTargets.isProtectedTarget(clazz)){
+                        agentHookChain.detect(context, detectionResult);
+                        hookHelperNames.addAll(AgentHookDetector.extractHelperClassNames(detectionResult));
+                        checkDiskHookInFallbackMode(clazz, detectionResult, diskBytecodeProvider);
+                    }
+                    if(options.isDeep() || shouldBytecodeScan(detectionResult, options.bytecodeThreshold)
+                            || runtimeComponentsByClass.containsKey(clazz)
+                            || isStandardCandidateShape(clazz)
+                            || hasSuspiciousTransformer(transformersByClass.get(clazz))){
+                        bytecodeChain.detect(context, detectionResult);
+                    }else if(options.isPayloadSweepAll()){
+                        payloadChain.detect(context, detectionResult);
+                    }
+                }
+
+                // Pass-2: Automatic follow-up capture of external POJO helper classes referenced by agent hooks
+                if(!hookHelperNames.isEmpty()){
+                    List<Class<?>> extraHelpers = new ArrayList<Class<?>>();
+                    for(Class<?> clazz: contexts.keySet()){
+                        if(hookHelperNames.contains(clazz.getName())
+                                && !capturedBytecode.containsKey(clazz)
+                                && !jvmtiProbedHosts.containsKey(clazz)
+                                && canCaptureBytecode(ins, clazz)){
+                            extraHelpers.add(clazz);
+                        }
+                    }
+                    if(!extraHelpers.isEmpty()){
+                        LogUtils.progress("Pass-2 external hook helper capture started: " + extraHelpers.size());
+                        Map<Class<?>, byte[]> helperBytes = captureBytecodeBatch(
+                                ins, extraHelpers, options.classBudgetMs, options.bytecodeBatchSize);
+                        capturedBytecode.putAll(helperBytes);
+                        options.totalCandidateCount += helperBytes.size();
+                        for(Map.Entry<Class<?>, byte[]> entry: helperBytes.entrySet()){
+                            ScanControl.checkpoint();
+                            Class<?> clazz = entry.getKey();
+                            byte[] bytecode = entry.getValue();
+                            DetectionContext context = contexts.get(clazz);
+                            DetectionResult detectionResult = detectionResults.get(clazz);
+                            if(context == null || detectionResult == null || bytecode == null || bytecode.length == 0){
+                                continue;
+                            }
+                            context.setBytecode(bytecode);
+                            detectionResult.setSha256(sha256(bytecode));
+                            compareCodeSourceBytecode(context, clazz, bytecode, diskBytecodeProvider);
+                            bytecodeChain.detect(context, detectionResult);
+                        }
+                        LogUtils.progress("Pass-2 external hook helper capture completed: " + helperBytes.size());
+                    }
+                }
+
+                options.captureElapsedMs = System.currentTimeMillis() - captureStarted;
+                options.bytecodeCapturedCount = capturedBytecode.size() + jvmtiProbedHosts.size();
+
+                // Pass-3: Final verification and threshold filtering
+                int finalized = 0;
                 for(Map.Entry<Class<?>, DetectionContext> entry: contexts.entrySet()){
                     ScanControl.checkpoint();
                     finalized += 1;
                     Class<?> clazz = entry.getKey();
                     DetectionContext context = entry.getValue();
                     DetectionResult detectionResult = detectionResults.get(clazz);
-                    byte[] bytecode = bytecodeByClass.get(clazz);
-                    if(bytecode != null && bytecode.length > 0){
-                        context.setBytecode(bytecode);
-                        detectionResult.setSha256(sha256(bytecode));
-                        if(runtimeComponentsByClass.containsKey(clazz)){
-                            compareCodeSourceBytecode(context, clazz, bytecode, diskBytecodeProvider);
-                        }
-                        if(AgentHookTargets.isProtectedTarget(clazz)){
-                            agentHookChain.detect(context, detectionResult);
-                        }
-                        if(options.isDeep() || shouldBytecodeScan(detectionResult, options.bytecodeThreshold)){
-                            bytecodeChain.detect(context, detectionResult);
-                        }else if(options.isPayloadSweepAll()){
-                            payloadChain.detect(context, detectionResult);
-                        }
-                    }
-                    if(options.isDeep() && runtimeComponentsByClass.containsKey(clazz)){
+                    if(options.isDeep() && runtimeComponentsByClass.containsKey(clazz)
+                            && !jvmtiProbedHosts.containsKey(clazz)){
                         context.setSuppressTrustedCodeSourceDiscount(!context.isCodeSourceBytecodeMatch());
                     }
                     finalChain.detect(context, detectionResult);
@@ -280,16 +413,24 @@ public class Agent {
             if(loadedClassesNames.contains(name)){
                 Class<?> clazz = findLoadedClass(loadedClasses, name);
                 if(clazz != null){
-                    DetectionResult detectionResult = scanClass(ins, clazz, outlookChain, bytecodeChain, agentHookChain, finalChain, transformersByClass, runtimeComponentsByClass, capturedBytecode, inspectProtectedAgentHooks, false, options.classBudgetMs, options.isDeep());
+                    options.scannedClassCount = 1;
+                    DetectionResult detectionResult = scanClass(ins, clazz, outlookChain, bytecodeChain, agentHookChain,
+                            finalChain, transformersByClass, runtimeComponentsByClass, capturedBytecode,
+                            jvmtiProbedHosts, agentAudit, false, options.classBudgetMs, options.isDeep());
+                    options.bytecodeCapturedCount = capturedBytecode.size() + jvmtiProbedHosts.size();
                     addResult(clazz, detectionResult, runtimeComponentsByClass.get(clazz), resultClasses, detectionResults);
                 }
             }else if(name.contains("*")){
                 Set<Class<?>> findClasses = SearchUtils.searchClass(ins, name, true, null);
+                options.scannedClassCount = findClasses.size();
                 for(Class<?> clazz: findClasses){
                     ScanControl.checkpoint();
-                    DetectionResult detectionResult = scanClass(ins, clazz, outlookChain, bytecodeChain, agentHookChain, finalChain, transformersByClass, runtimeComponentsByClass, capturedBytecode, inspectProtectedAgentHooks, false, options.classBudgetMs, options.isDeep());
+                    DetectionResult detectionResult = scanClass(ins, clazz, outlookChain, bytecodeChain, agentHookChain,
+                            finalChain, transformersByClass, runtimeComponentsByClass, capturedBytecode,
+                            jvmtiProbedHosts, agentAudit, false, options.classBudgetMs, options.isDeep());
                     addResult(clazz, detectionResult, runtimeComponentsByClass.get(clazz), resultClasses, detectionResults);
                 }
+                options.bytecodeCapturedCount = capturedBytecode.size() + jvmtiProbedHosts.size();
             }else{
                 LogUtils.logit("class name [" + name + "] not found in loaded classes");
             }
@@ -297,8 +438,10 @@ public class Agent {
 
         ScanCache cache = ScanCache.load(new File(agent_work_directory, "cache.json"));
         ScanControl.checkpoint();
-        writeResults(resultClasses, detectionResults, runtimeComponentsByClass, capturedBytecode, cache, options);
-        LogUtils.progress("JavaShellRadar scan completed, reported classes: " + resultClasses.size());
+        writeResults(resultClasses, detectionResults, runtimeComponentsByClass, capturedBytecode,
+                jvmtiProbedHosts, agentAudit, cache, options);
+        LogUtils.progress("JavaShellRadar scan completed, reported classes: " + resultClasses.size()
+                + ", primary findings: " + options.primaryFindingCount);
     }
 
     private static void awaitDeepConfirmation(AgentOptions options, DeepCandidatePlanner.Plan plan){
@@ -364,45 +507,58 @@ public class Agent {
         return properties;
     }
 
-    private static DetectionResult scanClass(Instrumentation ins, Class<?> clazz, DetectorChain outlookChain, DetectorChain bytecodeChain, DetectorChain agentHookChain, DetectorChain finalChain, Map<Class<?>, List<TransformerDescriptor>> transformersByClass, Map<Class<?>, List<RuntimeComponentScanner.ComponentDescriptor>> runtimeComponentsByClass, Map<Class<?>, byte[]> capturedBytecode, boolean inspectProtectedAgentHooks, boolean defaultScan, long classBudgetMs, boolean deepMode){
+    private static DetectionResult scanClass(Instrumentation ins, Class<?> clazz, DetectorChain outlookChain,
+                                             DetectorChain bytecodeChain, DetectorChain agentHookChain,
+                                             DetectorChain finalChain,
+                                             Map<Class<?>, List<AgentInventoryService.TransformerRecord>> transformersByClass,
+                                             Map<Class<?>, List<RuntimeComponentScanner.ComponentDescriptor>> runtimeComponentsByClass,
+                                             Map<Class<?>, byte[]> capturedBytecode,
+                                             Map<Class<?>, AgentInventoryService.HostHookAudit> jvmtiProbedHosts,
+                                             AgentInventoryService.AgentAuditReport agentAudit,
+                                             boolean defaultScan, long classBudgetMs, boolean deepMode){
         ScanControl.checkpoint();
         long started = System.currentTimeMillis();
         DetectionContext context = DetectionContext.fromClass(clazz);
+        context.setModifiableClass(safeIsModifiable(ins, clazz));
         DetectionResult result = outlookChain.detect(context);
-        DiskClassBytecodeProvider annotationProvider = new DiskClassBytecodeProvider();
+        DiskClassBytecodeProvider provider = new DiskClassBytecodeProvider();
         try{
             addAnnotationEvidence(context, result, clazz,
-                    runtimeComponentsByClass == null ? null : runtimeComponentsByClass.get(clazz), annotationProvider);
-        }finally{
-            annotationProvider.close();
-        }
-        addTransformerEvidence(result, transformersByClass == null ? null : transformersByClass.get(clazz));
-        addRuntimeComponentEvidence(result, runtimeComponentsByClass == null ? null : runtimeComponentsByClass.get(clazz));
-        if(shouldBytecodeScan(ins, clazz, result, defaultScan)){
-            ScanControl.checkpoint();
-            byte[] bytecode = captureBytecode(ins, clazz);
-            ScanControl.checkpoint();
-            context.setBytecode(bytecode);
-            if(bytecode != null && bytecode.length > 0){
-                if(capturedBytecode != null){
-                    capturedBytecode.put(clazz, bytecode);
-                }
-                result.setSha256(sha256(bytecode));
-                if(runtimeComponentsByClass != null && runtimeComponentsByClass.containsKey(clazz)){
-                    DiskClassBytecodeProvider provider = new DiskClassBytecodeProvider();
-                    try{
-                        compareCodeSourceBytecode(context, clazz, bytecode, provider);
-                    }finally{
-                        provider.close();
+                    runtimeComponentsByClass == null ? null : runtimeComponentsByClass.get(clazz), provider);
+            addTransformerEvidence(result, transformersByClass == null ? null : transformersByClass.get(clazz));
+            addRuntimeComponentEvidence(result, runtimeComponentsByClass == null ? null : runtimeComponentsByClass.get(clazz));
+            if(agentAudit != null && agentAudit.isJvmtiBytecodeReady() && AgentHookTargets.isProtectedTarget(clazz)){
+                AgentInventoryService.HostHookAudit hostAudit = agentAudit.findHostHook(clazz);
+                if(hostAudit != null && hostAudit.getProbe() != null){
+                    if(jvmtiProbedHosts != null){
+                        jvmtiProbedHosts.put(clazz, hostAudit);
                     }
+                    result.setSha256(hostAudit.getProbe().getLiveMethodDigest());
+                    applyJvmtiProbeFindings(context, result, hostAudit, new LinkedHashSet<String>());
                 }
-                if(AgentHookTargets.isProtectedTarget(clazz)){
-                    agentHookChain.detect(context, result);
+            }else if(shouldBytecodeScan(ins, clazz, result, defaultScan)){
+                ScanControl.checkpoint();
+                byte[] bytecode = captureBytecode(ins, clazz);
+                ScanControl.checkpoint();
+                context.setBytecode(bytecode);
+                if(bytecode != null && bytecode.length > 0){
+                    if(capturedBytecode != null){
+                        capturedBytecode.put(clazz, bytecode);
+                    }
+                    result.setSha256(sha256(bytecode));
+                    compareCodeSourceBytecode(context, clazz, bytecode, provider);
+                    if(AgentHookTargets.isProtectedTarget(clazz)){
+                        agentHookChain.detect(context, result);
+                        checkDiskHookInFallbackMode(clazz, result, provider);
+                    }
+                    bytecodeChain.detect(context, result);
                 }
-                bytecodeChain.detect(context, result);
             }
+        }finally{
+            provider.close();
         }
-        if(deepMode && runtimeComponentsByClass != null && runtimeComponentsByClass.containsKey(clazz)){
+        if(deepMode && runtimeComponentsByClass != null && runtimeComponentsByClass.containsKey(clazz)
+                && (jvmtiProbedHosts == null || !jvmtiProbedHosts.containsKey(clazz))){
             context.setSuppressTrustedCodeSourceDiscount(!context.isCodeSourceBytecodeMatch());
         }
         if(finalChain != null){
@@ -410,9 +566,78 @@ public class Agent {
         }
         long elapsed = System.currentTimeMillis() - started;
         if(classBudgetMs > 0 && elapsed > classBudgetMs){
-            LogUtils.logit("class scan over budget, name: " + safeClassName(clazz) + ", elapsed(ms): " + elapsed + ", budget(ms): " + classBudgetMs);
+            LogUtils.logit("class scan over budget, name: " + TerminalTextEscaper.escape(safeClassName(clazz))
+                    + ", elapsed(ms): " + elapsed + ", budget(ms): " + classBudgetMs);
         }
         return result;
+    }
+
+    private static void applyJvmtiProbeFindings(DetectionContext context, DetectionResult result,
+                                                AgentInventoryService.HostHookAudit hostAudit,
+                                                Set<String> hookHelperNames){
+        if(context == null || result == null || hostAudit == null || hostAudit.getProbe() == null){
+            return;
+        }
+        LiveBytecodeAnalyzer.ProbeReport probe = hostAudit.getProbe();
+        // Benign APM/RASP coexistence: verified on-disk APM/RASP instrumentation without malicious
+        // signals stays clean in the main suspicious table and is reported in the Agent audit section.
+        if(hostAudit.getMode() == AgentInventoryService.AgentInjectionMode.BENIGN_APM_INSTRUMENTED){
+            if(probe.isDiskCompared()){
+                context.setCodeSourceBytecodeCompared(true);
+                context.setCodeSourceBytecodeMatch(true);
+                context.setSuppressTrustedCodeSourceDiscount(false);
+            }
+            return;
+        }
+        if(probe.isDiskCompared()){
+            context.setCodeSourceBytecodeCompared(true);
+            context.setCodeSourceBytecodeMatch(!probe.isLiveDiffersFromDisk());
+            context.setSuppressTrustedCodeSourceDiscount(probe.isLiveDiffersFromDisk() || probe.isDiskHasAgentHook());
+        }
+        if(probe.isProtectedShortCircuitHook()){
+            String helper = probe.getHelperClassNames().isEmpty()
+                    ? "<unknown>" : probe.getHelperClassNames().get(0);
+            result.addEvidence(new Evidence("agent-hook", "short-circuit-request-hook",
+                    "Protected request hook " + probe.getClassName() + "." + probe.getProtectedMethod()
+                            + " creates helper " + helper
+                            + " and short-circuits through Object.equals(Object[]) (verified via JVMTI zero-retransform probe)",
+                    RiskScore.HIGH, "agent.hook"));
+            if(hookHelperNames != null){
+                hookHelperNames.addAll(probe.getHelperClassNames());
+            }
+        }
+        if(probe.isLiveDiffersFromDisk()){
+            result.addEvidence(new Evidence("agent-hook", "jvmti-live-method-tampered",
+                    "Live JVMTI method bytecode differs from on-disk class without retransform: "
+                            + probe.getModifiedMethods(),
+                    RiskScore.HIGH, "agent.hook"));
+        }
+        if(!probe.getInlineRiskyCalls().isEmpty()){
+            result.addEvidence(new Evidence("agent-hook", "agent-hook-inline-sink",
+                    "Protected host method invokes high-risk API inline (JVMTI probe): "
+                            + probe.getInlineRiskyCalls(),
+                    RiskScore.HIGH, "agent.hook"));
+        }
+        if(probe.isDiskHasAgentHook()){
+            result.addEvidence(new Evidence("agent-hook", "agent-hook-disk-tampered",
+                    "On-disk archive class for " + probe.getClassName()
+                            + " is ALSO poisoned with an agent hook (Mode D); do not trust local JAR",
+                    RiskScore.HIGH, "agent.hook"));
+        }
+    }
+
+    private static void checkDiskHookInFallbackMode(Class<?> clazz, DetectionResult result,
+                                                    DiskClassBytecodeProvider provider){
+        if(clazz == null || result == null || provider == null){
+            return;
+        }
+        DiskClassBytecodeProvider.Result disk = provider.read(clazz);
+        if(disk.isFound() && LiveBytecodeAnalyzer.detectHookInClassBytes(clazz.getName(), disk.getBytecode())){
+            result.addEvidence(new Evidence("agent-hook", "agent-hook-disk-tampered",
+                    "On-disk archive class for " + clazz.getName()
+                            + " is ALSO poisoned with an agent hook (Mode D); do not trust local JAR",
+                    RiskScore.HIGH, "agent.hook"));
+        }
     }
 
     private static void compareCodeSourceBytecode(DetectionContext context, Class<?> clazz, byte[] captured,
@@ -424,8 +649,10 @@ public class Agent {
         if(!disk.isFound()){
             return;
         }
+        boolean equivalent = DiskClassBytecodeProvider.equivalent(captured, disk.getBytecode());
         context.setCodeSourceBytecodeCompared(true);
-        context.setCodeSourceBytecodeMatch(DiskClassBytecodeProvider.equivalent(captured, disk.getBytecode()));
+        context.setCodeSourceBytecodeMatch(equivalent);
+        context.setSuppressTrustedCodeSourceDiscount(!equivalent);
     }
 
     private static void addAnnotationEvidence(DetectionContext context, DetectionResult result, Class<?> clazz,
@@ -453,32 +680,54 @@ public class Agent {
         }
     }
 
-    private static void addTransformerEvidence(DetectionResult result, List<TransformerDescriptor> descriptors){
-        if(result == null || descriptors == null || descriptors.isEmpty()){
+    private static void addTransformerEvidence(DetectionResult result, List<AgentInventoryService.TransformerRecord> records){
+        if(result == null || records == null || records.isEmpty()){
             return;
         }
-        int total = descriptors.size();
-        int retransformable = 0;
+        int suspiciousTotal = 0;
+        int suspiciousRetransformable = 0;
         StringBuilder sources = new StringBuilder();
-        for(int i = 0; i < descriptors.size(); i++){
-            TransformerDescriptor descriptor = descriptors.get(i);
-            if(descriptor.retransformable){
-                retransformable += 1;
+        for(int i = 0; i < records.size(); i++){
+            AgentInventoryService.TransformerRecord record = records.get(i);
+            if(record == null || !record.isSuspiciousCandidate()){
+                continue;
+            }
+            suspiciousTotal += 1;
+            if(record.isRetransformable()){
+                suspiciousRetransformable += 1;
             }
             if(sources.length() > 0){
                 sources.append(", ");
             }
-            sources.append(descriptor.managerName);
+            sources.append(record.getManagerName()).append("@").append(record.getInstrumentationHash());
         }
-        if(retransformable > 0){
+        if(suspiciousTotal == 0){
+            return;
+        }
+        if(suspiciousRetransformable > 0){
             result.addEvidence(new Evidence("transformer", "registered-retransformer",
-                    "Class is currently registered as retransformable ClassFileTransformer, count: " + retransformable + "/" + total + ", managers: " + sources,
+                    "Class is registered as suspicious no-disk retransformable ClassFileTransformer, count: "
+                            + suspiciousRetransformable + "/" + suspiciousTotal + ", managers: " + sources,
                     RETRANSFORMABLE_TRANSFORMER_SCORE, "transformer"));
         }else{
             result.addEvidence(new Evidence("transformer", "registered-transformer",
-                    "Class is currently registered as ClassFileTransformer, count: " + total + ", managers: " + sources,
+                    "Class is registered as suspicious no-disk ClassFileTransformer, count: "
+                            + suspiciousTotal + ", managers: " + sources,
                     TRANSFORMER_SCORE, "transformer"));
         }
+    }
+
+    private static boolean hasSuspiciousTransformer(List<AgentInventoryService.TransformerRecord> records){
+        if(records == null || records.isEmpty()){
+            return false;
+        }
+        for(int i = 0; i < records.size(); i++){
+            AgentInventoryService.TransformerRecord record = records.get(i);
+            if(record != null && record.isSuspiciousCandidate()){
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void addRuntimeComponentEvidence(DetectionResult result, List<RuntimeComponentScanner.ComponentDescriptor> descriptors){
@@ -516,24 +765,34 @@ public class Agent {
     private static void addResult(Class<?> clazz, DetectionResult detectionResult,
                                   List<RuntimeComponentScanner.ComponentDescriptor> runtimeComponents,
                                   List<Class<?>> resultClasses, Map<Class<?>, DetectionResult> detectionResults){
-        LogUtils.logit("[!] find suspicious class: [" + safeClassName(clazz) + "]  class hashcode: [" + Integer.toHexString(clazz.hashCode()) + "]  ClassLoader: [" + safeClassLoaderName(clazz) + "]  ClassLoader hashcode: [" + safeClassLoaderHash(clazz) + "]\n\n");
+        String safeName = TerminalTextEscaper.escape(safeClassName(clazz));
+        LogUtils.logit("[!] find suspicious class: [" + safeName + "]  class hashcode: ["
+                + safeIdentityHash(clazz) + "]  ClassLoader: ["
+                + TerminalTextEscaper.escape(safeClassLoaderName(clazz)) + "]  ClassLoader hashcode: ["
+                + safeClassLoaderHash(clazz) + "]\n\n");
         FindingClassification classification = FindingClassification.classify(detectionResult, runtimeComponents);
         if(classification.isPrimaryFinding()){
             String prefix = detectionResult.getScore() >= RiskScore.HIGH ? "FOUND" : "REPORTED";
             LogUtils.progress(prefix + " " + detectionResult.getRiskLevel() + " behaviorScore="
                     + detectionResult.getScore() + " memoryConfidence=" + classification.getMemoryConfidence()
-                    + " category=" + classification.getCategory() + " class=" + safeClassName(clazz));
+                    + " category=" + classification.getCategory() + " class=" + safeName);
         }else{
             LogUtils.progress("APP_RISK behaviorScore=" + detectionResult.getScore() + " memoryScore="
                     + classification.getMemoryScore() + " category=" + classification.getCategory()
-                    + " class=" + safeClassName(clazz));
+                    + " class=" + safeName);
         }
         resultClasses.add(clazz);
         detectionResults.put(clazz, detectionResult);
     }
 
-    private static void writeResults(List<Class<?>> resultClasses, Map<Class<?>, DetectionResult> detectionResults, Map<Class<?>, List<RuntimeComponentScanner.ComponentDescriptor>> runtimeComponentsByClass, Map<Class<?>, byte[]> capturedBytecode, ScanCache cache, AgentOptions options){
-        List<ReportItem> reportItems = prepareReportItems(resultClasses, detectionResults, runtimeComponentsByClass, capturedBytecode, cache);
+    private static void writeResults(List<Class<?>> resultClasses, Map<Class<?>, DetectionResult> detectionResults,
+                                     Map<Class<?>, List<RuntimeComponentScanner.ComponentDescriptor>> runtimeComponentsByClass,
+                                     Map<Class<?>, byte[]> capturedBytecode,
+                                     Map<Class<?>, AgentInventoryService.HostHookAudit> jvmtiProbedHosts,
+                                     AgentInventoryService.AgentAuditReport agentAudit,
+                                     ScanCache cache, AgentOptions options){
+        List<ReportItem> reportItems = prepareReportItems(resultClasses, detectionResults,
+                runtimeComponentsByClass, capturedBytecode, jvmtiProbedHosts, cache);
         sortReportItems(reportItems);
         prepareReportGrouping(reportItems);
         int order = 1;
@@ -556,11 +815,17 @@ public class Agent {
         markdown.append("## 扫描摘要\n\n");
         markdown.append("| 项目 | 值 |\n");
         markdown.append("| --- | --- |\n");
+        markdown.append("| 协议版本 | ").append(PROTOCOL_VERSION).append(" |\n");
         markdown.append("| 报告阈值 | ").append(options.threshold).append(" |\n");
         markdown.append("| 字节码扫描阈值 | ").append(options.bytecodeThreshold).append(" |\n");
         markdown.append("| 字节码捕获批次 | ").append(options.bytecodeBatchSize).append(" |\n");
         markdown.append("| 全局扫描超时(ms) | ").append(options.scanTimeoutMs).append(" |\n");
         markdown.append("| 扫描模式 | ").append(markdownEscape(options.scanMode)).append(" |\n");
+        markdown.append("| 字节码采集方式 | `").append(markdownEscape(options.bytecodeCaptureMethod)).append("` |\n");
+        markdown.append("| 采集副作用边界 | ").append(markdownEscape(options.captureSideEffectBoundary)).append(" |\n");
+        markdown.append("| 已加载类总数 | ").append(options.loadedClassCount).append(" |\n");
+        markdown.append("| 已扫描类数 | ").append(options.scannedClassCount).append(" |\n");
+        markdown.append("| 已采集/探针核验类数 | ").append(options.bytecodeCapturedCount).append(" |\n");
         markdown.append("| Standard 候选数 | ").append(options.standardCandidateCount).append(" |\n");
         markdown.append("| 最终字节码候选数 | ").append(options.totalCandidateCount).append(" |\n");
         markdown.append("| Deep 新增候选数 | ").append(options.additionalCandidateCount).append(" |\n");
@@ -569,6 +834,8 @@ public class Agent {
         markdown.append("| Payload sweep | ").append(markdownEscape(options.payloadSweep)).append(" |\n");
         markdown.append("| 增量模式 | ").append(options.incremental).append(" |\n");
         markdown.append("| 可疑类数量 | ").append(resultClasses.size()).append(" |\n\n");
+
+        appendAgentAuditMarkdownSection(markdown, agentAudit, options);
 
         for(ReportItem item: reportItems){
             ScanControl.checkpoint();
@@ -590,12 +857,30 @@ public class Agent {
             WebShellProfile profile = item.profile;
             FindingClassification classification = item.classification;
             List<RuntimeComponentScanner.ComponentDescriptor> runtimeComponents = item.runtimeComponents;
-            String tmp = "";
-            try{
-                tmp = String.format("order       : %d\nname        : %s\nrisk level  : %s\nscore       : %d\nlevel       : %s\ntype        : %s (%s)\nprofile     : entry=%s; loader=%s; crypto=%s; protocol=%s; context=%s\ntypeReasons : %s\nsha256      : %s\nstatus      : %s\nclassFile   : %s\nsourceFile  : %s\ncodeSource  : %s\nhashcode    : %s\nclassloader : %s\nsuperClass  : %s\ninterfaces  : %s\nruntime     : %s\nevidence    : %s\n\n", order, clazz.getName(), level, detectionResult.getScore(), detectionResult.getRiskLevel(), safe(profile.getPossibleType()), safe(profile.getConfidence()), safe(profile.getEntry()), safe(profile.getLoader()), safe(profile.getCrypto()), safe(profile.getProtocol()), safe(profile.getContext()), safe(profile.reasonText()), safe(detectionResult.getSha256()), status, classFile.getAbsolutePath(), sourceFile.getAbsolutePath(), safe(detectionResult.getLocation()), Integer.toHexString(clazz.hashCode()), safeClassLoaderName(clazz), safeSuperClassName(clazz), safeInterfaceNames(clazz), formatRuntimeComponents(runtimeComponents), formatEvidence(detectionResult));
-            }catch (Throwable e){
-                tmp = String.format("order       : %d\nname        : %s\nrisk level  : %s\nscore       : %d\nlevel       : %s\ntype        : %s (%s)\nprofile     : entry=%s; loader=%s; crypto=%s; protocol=%s; context=%s\ntypeReasons : %s\nsha256      : %s\nstatus      : %s\nclassFile   : %s\nsourceFile  : %s\ncodeSource  : %s\nhashcode    : %s\nclassloader : %s\nsuperClass  : [unknown]\ninterfaces  : [unknown]\nruntime     : %s\nevidence    : %s\n\n", order, safeClassName(clazz), level, detectionResult.getScore(), detectionResult.getRiskLevel(), safe(profile.getPossibleType()), safe(profile.getConfidence()), safe(profile.getEntry()), safe(profile.getLoader()), safe(profile.getCrypto()), safe(profile.getProtocol()), safe(profile.getContext()), safe(profile.reasonText()), safe(detectionResult.getSha256()), status, classFile.getAbsolutePath(), sourceFile.getAbsolutePath(), safe(detectionResult.getLocation()), Integer.toHexString(clazz.hashCode()), safeClassLoaderName(clazz), formatRuntimeComponents(runtimeComponents), formatEvidence(detectionResult));
-            }
+            String safeName = TerminalTextEscaper.escape(safeClassName(clazz));
+            String safeLocation = TerminalTextEscaper.escape(safe(detectionResult.getLocation()));
+            String safeLoader = TerminalTextEscaper.escape(safeClassLoaderName(clazz));
+            String safeSuper = TerminalTextEscaper.escape(safeSuperClassName(clazz));
+            String safeIfaces = TerminalTextEscaper.escape(safeInterfaceNames(clazz));
+            String safeRuntime = TerminalTextEscaper.escape(formatRuntimeComponents(runtimeComponents));
+            String safeEvidence = TerminalTextEscaper.escape(formatEvidence(detectionResult));
+            String tmp = String.format("order       : %d\nname        : %s\nrisk level  : %s\nscore       : %d\nlevel       : %s\ntype        : %s (%s)\nprofile     : entry=%s; loader=%s; crypto=%s; protocol=%s; context=%s\ntypeReasons : %s\nsha256      : %s\nstatus      : %s\ndecompile   : %s\nclassFile   : %s\nsourceFile  : %s\ncodeSource  : %s\nhashcode    : %s\nclassloader : %s\nsuperClass  : %s\ninterfaces  : %s\nruntime     : %s\nevidence    : %s\n\n",
+                    order, safeName, level, detectionResult.getScore(), detectionResult.getRiskLevel(),
+                    TerminalTextEscaper.escape(safe(profile.getPossibleType())),
+                    TerminalTextEscaper.escape(safe(profile.getConfidence())),
+                    TerminalTextEscaper.escape(safe(profile.getEntry())),
+                    TerminalTextEscaper.escape(safe(profile.getLoader())),
+                    TerminalTextEscaper.escape(safe(profile.getCrypto())),
+                    TerminalTextEscaper.escape(safe(profile.getProtocol())),
+                    TerminalTextEscaper.escape(safe(profile.getContext())),
+                    TerminalTextEscaper.escape(safe(profile.reasonText())),
+                    TerminalTextEscaper.escape(safe(detectionResult.getSha256())),
+                    TerminalTextEscaper.escape(status),
+                    TerminalTextEscaper.escape(item.decompileStatus),
+                    TerminalTextEscaper.escape(classFile.getAbsolutePath()),
+                    TerminalTextEscaper.escape(sourceFile.getAbsolutePath()),
+                    safeLocation, safeIdentityHash(clazz), safeLoader, safeSuper, safeIfaces,
+                    safeRuntime, safeEvidence);
             tmp = "category    : " + classification.getCategory()
                     + "\nfinding conf: " + classification.getFindingConfidence()
                     + "\nmemory conf : " + classification.getMemoryConfidence()
@@ -617,10 +902,15 @@ public class Agent {
                     indexedFindingCount += 1;
                 }
             }
-            jsonItems.add(toJsonItem(order, clazz, detectionResult, classFile, sourceFile, status, profile,
-                    runtimeComponents, classification));
+            jsonItems.add(toJsonItem(order, item));
             order += 1;
         }
+
+        options.primaryFindingCount = primaryCount;
+        options.applicationRiskCount = applicationRiskCount;
+        options.highCount = highCount;
+        options.criticalCount = criticalCount;
+        options.reportedCount = reportItems.size();
 
         appendMarkdownIndexSection(markdown, "内存威胁与活动运行时入口", primaryIndex);
         appendMarkdownIndexSection(markdown, "磁盘一致的应用风险与注入器", applicationIndex);
@@ -639,8 +929,7 @@ public class Agent {
         order = 1;
         for(ReportItem item: reportItems){
             ScanControl.checkpoint();
-            appendMarkdownDetail(markdown, order, item.clazz, item.detectionResult, item.classFile,
-                    item.sourceFile, item.status, item.profile, item.runtimeComponents, item.classification);
+            appendMarkdownDetail(markdown, order, item);
             order += 1;
         }
 
@@ -648,18 +937,27 @@ public class Agent {
         LogUtils.result(results + primaryLevel + applicationLevel);
         LogUtils.markdownResult(markdown.toString());
         if(options.writeJson){
-            PathUtils.writeTextToFile(new File(agent_work_directory, "result.json"), toJson(options, jsonItems));
+            PathUtils.writeTextToFile(new File(agent_work_directory, "result.json"),
+                    toJson(options, agentAudit, jsonItems));
         }
         cache.store(new File(agent_work_directory, "cache.json"), currentSha256);
         LogUtils.progress("Result written: " + new File(agent_work_directory, "result.md").getAbsolutePath());
     }
 
-    private static List<ReportItem> prepareReportItems(List<Class<?>> resultClasses, Map<Class<?>, DetectionResult> detectionResults, Map<Class<?>, List<RuntimeComponentScanner.ComponentDescriptor>> runtimeComponentsByClass, Map<Class<?>, byte[]> capturedBytecode, ScanCache cache){
+    private static List<ReportItem> prepareReportItems(List<Class<?>> resultClasses,
+                                                       Map<Class<?>, DetectionResult> detectionResults,
+                                                       Map<Class<?>, List<RuntimeComponentScanner.ComponentDescriptor>> runtimeComponentsByClass,
+                                                       Map<Class<?>, byte[]> capturedBytecode,
+                                                       Map<Class<?>, AgentInventoryService.HostHookAudit> jvmtiProbedHosts,
+                                                       ScanCache cache){
         List<ReportItem> items = new ArrayList<ReportItem>();
         for(int i = 0; i < resultClasses.size(); i++){
             ScanControl.checkpoint();
             Class<?> clazz = resultClasses.get(i);
-            writeCapturedArtifacts(clazz, capturedBytecode == null ? null : capturedBytecode.get(clazz));
+            byte[] bytes = capturedBytecode == null ? null : capturedBytecode.get(clazz);
+            boolean jvmtiOnly = (bytes == null || bytes.length == 0)
+                    && jvmtiProbedHosts != null && jvmtiProbedHosts.containsKey(clazz);
+            String decompileState = writeCapturedArtifacts(clazz, bytes, jvmtiOnly);
             File classFile = PathUtils.getStorePath(clazz, true);
             File sourceFile = PathUtils.getStorePath(clazz, false);
             DetectionResult detectionResult = detectionResults == null ? null : detectionResults.get(clazz);
@@ -670,7 +968,7 @@ public class Agent {
             WebShellProfile profile = WebShellProfile.analyze(clazz, detectionResult, sourceFile);
             List<RuntimeComponentScanner.ComponentDescriptor> runtimeComponents = runtimeComponentsByClass == null ? null : runtimeComponentsByClass.get(clazz);
             FindingClassification classification = FindingClassification.classify(detectionResult, runtimeComponents, profile);
-            items.add(new ReportItem(clazz, detectionResult, classFile, sourceFile, status, profile,
+            items.add(new ReportItem(clazz, detectionResult, classFile, sourceFile, decompileState, status, profile,
                     runtimeComponents, classification, i));
         }
         return items;
@@ -957,12 +1255,18 @@ public class Agent {
                 || assignable(clazz, "org.apache.catalina.Valve")
                 || assignable(clazz, "com.tongweb.web.thor.Valve")
                 || assignable(clazz, "com.tongweb.catalina.Valve")
+                || assignable(clazz, "com.tongweb.container.Valve")
                 || assignable(clazz, "com.tongweb.server.Valve")
+                || assignable(clazz, "com.bes.enterprise.webtier.Valve")
+                || assignable(clazz, "org.glassfish.web.valve.GlassFishValve")
                 || assignable(clazz, "org.springframework.web.servlet.HandlerInterceptor")
                 || assignable(clazz, "org.springframework.web.servlet.mvc.Controller")
                 || assignable(clazz, "org.springframework.web.server.WebFilter")
                 || assignable(clazz, "org.springframework.web.server.WebHandler")
+                || assignable(clazz, "org.springframework.web.server.WebExceptionHandler")
                 || assignable(clazz, "org.springframework.web.reactive.function.server.HandlerFunction")
+                || assignable(clazz, "org.springframework.web.reactive.function.server.HandlerFilterFunction")
+                || assignable(clazz, "org.springframework.web.reactive.socket.WebSocketHandler")
                 || assignable(clazz, "io.netty.channel.ChannelHandler")
                 || assignable(clazz, "reactor.netty.ChannelPipelineConfigurer")
                 || assignable(clazz, "javax.websocket.Endpoint")
@@ -971,8 +1275,33 @@ public class Agent {
                 || assignable(clazz, "org.eclipse.jetty.server.HttpConfiguration$Customizer")
                 || assignable(clazz, "io.undertow.server.HttpHandler")
                 || assignable(clazz, "com.opensymphony.xwork2.Action")
+                || assignable(clazz, "org.apache.struts2.Action")
+                || assignable(clazz, "org.apache.catalina.connector.CoyoteAdapter")
+                || assignable(clazz, "org.apache.coyote.UpgradeProtocol")
+                || assignable(clazz, "org.apache.coyote.http11.upgrade.InternalHttpUpgradeHandler")
                 || assignable(clazz, "org.apache.dubbo.rpc.Filter")
                 || assignable(clazz, "com.alibaba.dubbo.rpc.Filter");
+    }
+
+    private static boolean isStandardCandidateShape(Class<?> clazz){
+        if(clazz == null || isPlatformClass(clazz.getName())){
+            return false;
+        }
+        return assignable(clazz, "org.apache.catalina.Valve")
+                || assignable(clazz, "com.tongweb.catalina.Valve")
+                || assignable(clazz, "com.tongweb.container.Valve")
+                || assignable(clazz, "com.tongweb.server.Valve")
+                || assignable(clazz, "com.tongweb.web.thor.Valve")
+                || assignable(clazz, "com.bes.enterprise.webtier.Valve")
+                || assignable(clazz, "org.glassfish.web.valve.GlassFishValve")
+                || assignable(clazz, "org.springframework.web.server.WebFilter")
+                || assignable(clazz, "org.springframework.web.server.WebExceptionHandler")
+                || assignable(clazz, "org.springframework.web.server.WebHandler")
+                || assignable(clazz, "org.springframework.web.reactive.socket.WebSocketHandler")
+                || assignable(clazz, "org.springframework.web.reactive.function.server.HandlerFunction")
+                || assignable(clazz, "org.springframework.web.reactive.function.server.HandlerFilterFunction")
+                || assignable(clazz, "org.springframework.web.servlet.HandlerInterceptor")
+                || assignable(clazz, "java.lang.instrument.ClassFileTransformer");
     }
 
     private static boolean assignable(Class<?> clazz, String target){
@@ -1008,9 +1337,15 @@ public class Agent {
         return false;
     }
 
-    private static void writeCapturedArtifacts(Class<?> clazz, byte[] bytecode){
-        if(clazz == null || bytecode == null || bytecode.length == 0){
-            return;
+    private static String writeCapturedArtifacts(Class<?> clazz, byte[] bytecode, boolean jvmtiOnly){
+        if(clazz == null){
+            return "failed";
+        }
+        if(jvmtiOnly){
+            return "not-applicable-jvmti-readonly";
+        }
+        if(bytecode == null || bytecode.length == 0){
+            return "not-captured";
         }
         File classFile = PathUtils.getStorePath(clazz, true);
         File sourceFile = PathUtils.getStorePath(clazz, false);
@@ -1018,56 +1353,52 @@ public class Agent {
             PathUtils.writeByteArrayToFile(classFile, bytecode);
         }
         if(sourceFile.exists() && sourceFile.length() > 0){
-            return;
+            return decompileStatus(sourceFile);
         }
         String source;
+        boolean ok;
         try{
             source = Decompiler.decompile(classFile.getAbsolutePath(), null, false);
-            if(source == null || source.length() == 0){
-                source = "unknown";
+            if(source == null || source.trim().length() == 0
+                    || "unknown".equals(source.trim())
+                    || source.trim().startsWith("decompile failed:")){
+                source = "decompile failed: empty decompiler output";
+                ok = false;
+            }else{
+                ok = true;
             }
         }catch (Throwable e){
             source = "decompile failed: " + e.getClass().getName() + ": " + e.getMessage();
+            ok = false;
         }
-        PathUtils.writeByteArrayToFile(sourceFile, source.getBytes());
-        LogUtils.logit("Store java: " + clazz.getName() + " to " + sourceFile.getAbsolutePath());
+        try{
+            PathUtils.writeByteArrayToFile(sourceFile, source.getBytes("UTF-8"));
+        }catch (Throwable ignored){
+            PathUtils.writeTextToFile(sourceFile, source);
+        }
+        LogUtils.logit("Store java: " + TerminalTextEscaper.escape(clazz.getName())
+                + " to " + sourceFile.getAbsolutePath() + " (status=" + (ok ? "success" : "failed") + ")");
+        return ok ? "success" : "failed";
     }
 
     private static DetectorChain buildOutlookDetectorChain(){
-        return new DetectorChain()
-                .addDetector(new PackageNameDetector())
-                .addDetector(new ClassNameDetector())
-                .addDetector(new LocationDetector())
-                .addDetector(new ClassLoaderDetector())
-                .addDetector(new InterfaceDetector())
-                .addDetector(new SuperClassDetector());
+        return DefaultDetectorChains.outlookWithoutAnnotations();
     }
 
     private static DetectorChain buildBytecodeDetectorChain(){
-        return new DetectorChain()
-                .addDetector(new AnnotationDetector())
-                .addDetector(new PayloadConstantDetector())
-                .addDetector(new InvokeRuleDetector())
-                .addDetector(new FieldAccessDetector())
-                .addDetector(new BehaviorCombinationDetector())
-                .addDetector(new AgentTransformerDetector())
-                .addDetector(new MethodHandleDetector())
-                .addDetector(new AccessorDetector())
-                .addDetector(new ProxyDetector());
+        return DefaultDetectorChains.bytecode();
     }
 
     private static DetectorChain buildAgentHookDetectorChain(){
-        return new DetectorChain().addDetector(new AgentHookDetector());
+        return DefaultDetectorChains.agentHook();
     }
 
     private static DetectorChain buildPayloadDetectorChain(){
-        return new DetectorChain()
-                .addDetector(new PayloadConstantDetector());
+        return DefaultDetectorChains.payload();
     }
 
     private static DetectorChain buildFinalDetectorChain(){
-        return new DetectorChain()
-                .addDetector(new CodeSourceVerifierDetector());
+        return DefaultDetectorChains.finalVerification();
     }
 
     private static boolean shouldReport(DetectionResult detectionResult, int threshold){
@@ -1092,19 +1423,30 @@ public class Agent {
         if(clazz == null || clazz.isArray() || clazz.isPrimitive()){
             return false;
         }
-        if(isJvmGeneratedLambdaClass(clazz)){
+        if(isGenuineJvmHiddenLambda(ins, clazz)){
             return false;
         }
+        Boolean modifiable = safeIsModifiable(ins, clazz);
+        return modifiable != null && modifiable.booleanValue();
+    }
+
+    private static Boolean safeIsModifiable(Instrumentation ins, Class<?> clazz){
+        if(ins == null || clazz == null){
+            return null;
+        }
         try{
-            return ins.isModifiableClass(clazz);
+            return Boolean.valueOf(ins.isModifiableClass(clazz));
         }catch (Throwable ignored){
-            return false;
+            return Boolean.FALSE;
         }
     }
 
-    private static boolean isJvmGeneratedLambdaClass(Class<?> clazz){
+    private static boolean isGenuineJvmHiddenLambda(Instrumentation ins, Class<?> clazz){
         if(clazz == null || clazz.getName() == null){
             return false;
+        }
+        if(ClassNameDetector.isHiddenClass(clazz)){
+            return true;
         }
         String name = clazz.getName();
         if(name.indexOf("$$Lambda$") < 0){
@@ -1121,7 +1463,8 @@ public class Agent {
                 return false;
             }
         }
-        return true;
+        Boolean modifiable = safeIsModifiable(ins, clazz);
+        return modifiable != null && !modifiable.booleanValue();
     }
 
     private static boolean isInternalAgentClass(Class<?> clazz){
@@ -1129,7 +1472,10 @@ public class Agent {
             return false;
         }
         String name = clazz.getName();
-        return name.startsWith("com.rynez.javashellradar.detector.") || name.startsWith("com.rynez.javashellradar.agent.");
+        return name.startsWith("com.rynez.javashellradar.detector.")
+                || name.startsWith("com.rynez.javashellradar.agent.")
+                || name.startsWith("com.rynez.javashellradar.shaded.")
+                || name.startsWith("com.rynez.javashellkiller.arthas.agent.");
     }
 
     private static byte[] captureBytecode(Instrumentation ins, Class<?> clazz){
@@ -1226,10 +1572,10 @@ public class Agent {
         String loaderHash = "bootstrap";
         ClassLoader loader = clazz.getClassLoader();
         if(loader != null){
-            loaderName = loader.getClass().getName();
-            loaderHash = Integer.toHexString(loader.hashCode());
+            loaderName = TerminalTextEscaper.escape(loader.getClass().getName());
+            loaderHash = Integer.toHexString(System.identityHashCode(loader));
         }
-        return clazz.getName() + " | classHash=" + Integer.toHexString(clazz.hashCode())
+        return TerminalTextEscaper.escape(clazz.getName()) + " | classHash=" + safeIdentityHash(clazz)
                 + " | loader=" + loaderName + "@" + loaderHash;
     }
 
@@ -1261,7 +1607,11 @@ public class Agent {
         if(classLoader == null){
             return null;
         }
-        return Integer.toHexString(classLoader.hashCode());
+        return Integer.toHexString(System.identityHashCode(classLoader));
+    }
+
+    static String safeIdentityHash(Object value){
+        return value == null ? "0" : Integer.toHexString(System.identityHashCode(value));
     }
 
     private static String safeClassName(Class<?> clazz){
@@ -1279,7 +1629,7 @@ public class Agent {
         if(clazz == null || clazz.getClassLoader() == null){
             return "bootstrap";
         }
-        return Integer.toHexString(clazz.getClassLoader().hashCode());
+        return Integer.toHexString(System.identityHashCode(clazz.getClassLoader()));
     }
 
     private static String safeSuperClassName(Class<?> clazz){
@@ -1458,11 +1808,108 @@ public class Agent {
                 .append(" |\n");
     }
 
-    private static void appendMarkdownDetail(StringBuilder markdown, int order, Class<?> clazz,
-                                             DetectionResult detectionResult, File classFile, File sourceFile,
-                                             String status, WebShellProfile profile,
-                                             List<RuntimeComponentScanner.ComponentDescriptor> runtimeComponents,
-                                             FindingClassification classification){
+    private static void appendAgentAuditMarkdownSection(StringBuilder markdown,
+                                                        AgentInventoryService.AgentAuditReport agentAudit,
+                                                        AgentOptions options){
+        markdown.append("## Agent 与 Transformer 审计摘要\n\n");
+        if(agentAudit == null){
+            markdown.append("未执行 Agent 与 Transformer 审计。\n\n");
+            return;
+        }
+        List<AgentInventoryService.TransformerRecord> suspiciousTransformers = agentAudit.getSuspiciousTransformers();
+        List<AgentInventoryService.TransformerRecord> benignApmTransformers = agentAudit.getBenignApmTransformers();
+        List<AgentInventoryService.HostHookAudit> tamperedHosts = agentAudit.getTamperedHostHooks();
+        List<AgentInventoryService.HostHookAudit> benignApmHosts = agentAudit.getBenignApmHostHooks();
+
+        markdown.append("| 审计项 | 值 |\n");
+        markdown.append("| --- | --- |\n");
+        markdown.append("| JVMTI 只读字节码探针 | ").append(agentAudit.isJvmtiBytecodeReady()).append(" (`")
+                .append(markdownEscape(agentAudit.getProbeStatus())).append("`) |\n");
+        markdown.append("| 全 JVM InstrumentationImpl 盘点 | ").append(agentAudit.getInstrumentationCount())
+                .append(" (fullJvm=").append(agentAudit.isFullJvmInventoryAvailable())
+                .append(", walkMs=").append(agentAudit.getInstanceWalkMillis()).append(") |\n");
+        markdown.append("| 已注册 Transformer 总数 | ").append(agentAudit.getTransformers().size()).append(" |\n");
+        markdown.append("| 可疑无磁盘 Transformer 数 | ").append(suspiciousTransformers.size()).append(" |\n");
+        markdown.append("| 已验盘良性 APM/RASP Transformer 数 | ").append(benignApmTransformers.size()).append(" |\n");
+        markdown.append("| 已核验受保护宿主类数 | ").append(agentAudit.getHostHooks().size()).append(" |\n");
+        markdown.append("| 检出篡改/投毒宿主类数 | ").append(tamperedHosts.size()).append(" |\n");
+        markdown.append("| 良性 APM/RASP 插桩宿主类数 | ").append(benignApmHosts.size()).append(" |\n\n");
+
+        if(!agentAudit.isJvmtiBytecodeReady()){
+            markdown.append("> **采集边界提示**：当前平台未启用 JVMTI 原生只读探针，已降级为 `retransform-fallback`；Mode B 一次性注入 Hook 在降级模式下可能被 JVM 复原。\n\n");
+        }
+
+        if(!suspiciousTransformers.isEmpty()){
+            markdown.append("### 可疑无磁盘 Transformer\n\n");
+            markdown.append("| 序号 | 类名 | 信任分类 | 磁盘校验 | Retransformable | Inst Hash | ClassLoader |\n");
+            markdown.append("| --- | --- | --- | --- | --- | --- | --- |\n");
+            for(int i = 0; i < suspiciousTransformers.size(); i++){
+                AgentInventoryService.TransformerRecord t = suspiciousTransformers.get(i);
+                markdown.append("| ").append(i + 1)
+                        .append(" | `").append(markdownEscape(t.getClassName())).append("`")
+                        .append(" | ").append(markdownEscape(String.valueOf(t.getTrustCategory())))
+                        .append(" | ").append(markdownEscape(String.valueOf(t.getDiskPresence())))
+                        .append(" | ").append(t.isRetransformable())
+                        .append(" | `").append(markdownEscape(t.getInstrumentationHash())).append("`")
+                        .append(" | ").append(markdownEscape(t.getClassLoaderName())).append("@")
+                        .append(markdownEscape(t.getClassLoaderHash())).append(" |\n");
+            }
+            markdown.append("\n");
+        }
+
+        if(!benignApmTransformers.isEmpty()){
+            markdown.append("### 已识别良性 APM / RASP Transformer\n\n");
+            markdown.append("| 序号 | 类名 | 磁盘校验 | Retransformable | CodeSource |\n");
+            markdown.append("| --- | --- | --- | --- | --- |\n");
+            for(int i = 0; i < benignApmTransformers.size(); i++){
+                AgentInventoryService.TransformerRecord t = benignApmTransformers.get(i);
+                markdown.append("| ").append(i + 1)
+                        .append(" | `").append(markdownEscape(t.getClassName())).append("`")
+                        .append(" | ").append(markdownEscape(String.valueOf(t.getDiskPresence())))
+                        .append(" | ").append(t.isRetransformable())
+                        .append(" | ").append(markdownEscape(safe(t.getCodeSourceLocation()))).append(" |\n");
+            }
+            markdown.append("\n");
+        }
+
+        if(!tamperedHosts.isEmpty() || !benignApmHosts.isEmpty()){
+            markdown.append("### 受保护宿主类运行态核验\n\n");
+            markdown.append("| 宿主类 | 审计模式 | 变更方法 | 短路 Helper | 内联高危调用 | 说明 |\n");
+            markdown.append("| --- | --- | --- | --- | --- | --- |\n");
+            for(int i = 0; i < tamperedHosts.size(); i++){
+                AgentInventoryService.HostHookAudit h = tamperedHosts.get(i);
+                LiveBytecodeAnalyzer.ProbeReport p = h.getProbe();
+                String note = h.getMode() == AgentInventoryService.AgentInjectionMode.MODE_D_DISK_POISONED
+                        ? "磁盘 JAR 已被投毒，不可信本地归档，请离线替换完整包"
+                        : "运行态字节码存在非良性篡改";
+                markdown.append("| `").append(markdownEscape(h.getClassName())).append("`")
+                        .append(" | **").append(markdownEscape(String.valueOf(h.getMode()))).append("**")
+                        .append(" | ").append(markdownEscape(joinValues(p.getModifiedMethods(), ", ")))
+                        .append(" | ").append(markdownEscape(joinValues(p.getHelperClassNames(), ", ")))
+                        .append(" | ").append(markdownEscape(joinValues(p.getInlineRiskyCalls(), ", ")))
+                        .append(" | ").append(markdownEscape(note)).append(" |\n");
+            }
+            for(int i = 0; i < benignApmHosts.size(); i++){
+                AgentInventoryService.HostHookAudit h = benignApmHosts.get(i);
+                LiveBytecodeAnalyzer.ProbeReport p = h.getProbe();
+                markdown.append("| `").append(markdownEscape(h.getClassName())).append("`")
+                        .append(" | ").append(markdownEscape(String.valueOf(h.getMode())))
+                        .append(" | ").append(markdownEscape(joinValues(p.getModifiedMethods(), ", ")))
+                        .append(" |  |  | 仅命中已落盘良性 APM/RASP 调用，已自动豁免主报告误报 |\n");
+            }
+            markdown.append("\n");
+        }
+    }
+
+    private static void appendMarkdownDetail(StringBuilder markdown, int order, ReportItem item){
+        Class<?> clazz = item.clazz;
+        DetectionResult detectionResult = item.detectionResult;
+        File classFile = item.classFile;
+        File sourceFile = item.sourceFile;
+        String status = item.status;
+        WebShellProfile profile = item.profile;
+        List<RuntimeComponentScanner.ComponentDescriptor> runtimeComponents = item.runtimeComponents;
+        FindingClassification classification = item.classification;
         markdown.append("### ")
                 .append(order)
                 .append(". `")
@@ -1476,13 +1923,16 @@ public class Agent {
         markdown.append("| 发现置信度 | ").append(markdownEscape(classification.getFindingConfidence())).append(" |\n");
         markdown.append("| 内存分 | ").append(classification.getMemoryScore()).append(" |\n");
         markdown.append("| 内存异常置信度 | ").append(markdownEscape(classification.getMemoryConfidence())).append(" |\n");
+        if("disk-poisoned-agent-hook".equals(classification.getCategory())){
+            markdown.append("| 处置提醒 | **磁盘 JAR 已被投毒，不可信本地归档，请离线核验并替换完整发行包** |\n");
+        }
         markdown.append("| 状态 | ").append(markdownEscape(status)).append(" |\n");
         markdown.append("| SHA-256 | `").append(markdownEscape(safe(detectionResult.getSha256()))).append("` |\n");
         markdown.append("| Class 文件 | `").append(markdownEscape(classFile.getAbsolutePath())).append("` |\n");
         markdown.append("| 反编译源码 | `").append(markdownEscape(sourceFile.getAbsolutePath())).append("` |\n");
-        markdown.append("| 反编译状态 | ").append(markdownEscape(decompileStatus(sourceFile))).append(" |\n");
+        markdown.append("| 反编译状态 | ").append(markdownEscape(item.decompileStatus)).append(" |\n");
         markdown.append("| CodeSource | ").append(markdownEscape(safe(detectionResult.getLocation()))).append(" |\n");
-        markdown.append("| Hashcode | `").append(Integer.toHexString(clazz.hashCode())).append("` |\n");
+        markdown.append("| Hashcode | `").append(safeIdentityHash(clazz)).append("` |\n");
         markdown.append("| ClassLoader | ").append(markdownEscape(safeClassLoaderName(clazz))).append(" |\n");
         markdown.append("| 父类 | ").append(markdownEscape(safeSuperClassName(clazz))).append(" |\n");
         markdown.append("| 实现接口 | ").append(markdownEscape(safeInterfaceNames(clazz))).append(" |\n");
@@ -1611,25 +2061,34 @@ public class Agent {
         return builder.toString();
     }
 
-    private static String decompileStatus(File sourceFile){
-        if(sourceFile == null || !sourceFile.exists()){
+    static String decompileStatus(File sourceFile){
+        if(sourceFile == null || !sourceFile.isFile() || sourceFile.length() <= 0){
             return "failed";
         }
-        if(sourceFile.length() <= 0){
+        String content = PathUtils.getFileContent(sourceFile);
+        if(content == null){
+            return "failed";
+        }
+        String trimmed = content.trim();
+        if(trimmed.length() == 0
+                || "unknown".equals(trimmed)
+                || trimmed.startsWith("decompile failed:")){
             return "failed";
         }
         return "success";
     }
 
-    private static String markdownEscape(String value){
+    static String markdownEscape(String value){
         if(value == null){
             return "";
         }
-        StringBuilder builder = new StringBuilder();
+        StringBuilder builder = new StringBuilder(value.length() + 16);
         for(int i = 0; i < value.length(); i++){
             char c = value.charAt(i);
             if(c == '|'){
                 builder.append("\\|");
+            }else if(c == '`'){
+                builder.append("\\`");
             }else if(c == '\r'){
                 builder.append("<br>");
                 if(i + 1 < value.length() && value.charAt(i + 1) == '\n'){
@@ -1637,11 +2096,23 @@ public class Agent {
                 }
             }else if(c == '\n'){
                 builder.append("<br>");
+            }else if(c == '\t'){
+                builder.append("\\t");
+            }else if(TerminalTextEscaper.isUnsafe(c)){
+                appendUnicodeEscape(builder, c);
             }else{
                 builder.append(c);
             }
         }
         return builder.toString();
+    }
+
+    private static void appendUnicodeEscape(StringBuilder builder, char c){
+        builder.append("\\u")
+                .append(HEX[(c >>> 12) & 0x0f])
+                .append(HEX[(c >>> 8) & 0x0f])
+                .append(HEX[(c >>> 4) & 0x0f])
+                .append(HEX[c & 0x0f]);
     }
 
     private static String sha256(byte[] data){
@@ -1665,14 +2136,22 @@ public class Agent {
         }
     }
 
-    private static String toJson(AgentOptions options, List<String> items){
+    private static String toJson(AgentOptions options, AgentInventoryService.AgentAuditReport agentAudit,
+                                 List<String> items){
         StringBuilder builder = new StringBuilder();
         builder.append("{\n");
+        builder.append("  \"protocolVersion\": ").append(PROTOCOL_VERSION).append(",\n");
+        builder.append("  \"observedAtMillis\": ").append(System.currentTimeMillis()).append(",\n");
         builder.append("  \"threshold\": ").append(options.threshold).append(",\n");
         builder.append("  \"bytecodeThreshold\": ").append(options.bytecodeThreshold).append(",\n");
         builder.append("  \"bytecodeBatchSize\": ").append(options.bytecodeBatchSize).append(",\n");
         builder.append("  \"scanTimeoutMs\": ").append(options.scanTimeoutMs).append(",\n");
         builder.append("  \"scanMode\": \"").append(jsonEscape(options.scanMode)).append("\",\n");
+        builder.append("  \"loadedClassCount\": ").append(options.loadedClassCount).append(",\n");
+        builder.append("  \"scannedClassCount\": ").append(options.scannedClassCount).append(",\n");
+        builder.append("  \"bytecodeCapturedCount\": ").append(options.bytecodeCapturedCount).append(",\n");
+        builder.append("  \"bytecodeCaptureMethod\": \"").append(jsonEscape(options.bytecodeCaptureMethod)).append("\",\n");
+        builder.append("  \"captureSideEffectBoundary\": \"").append(jsonEscape(options.captureSideEffectBoundary)).append("\",\n");
         builder.append("  \"standardCandidateCount\": ").append(options.standardCandidateCount).append(",\n");
         builder.append("  \"totalCandidateCount\": ").append(options.totalCandidateCount).append(",\n");
         builder.append("  \"additionalCandidateCount\": ").append(options.additionalCandidateCount).append(",\n");
@@ -1681,6 +2160,13 @@ public class Agent {
         builder.append("  \"candidatePlan\": \"").append(jsonEscape(options.candidatePlanSummary)).append("\",\n");
         builder.append("  \"payloadSweep\": \"").append(jsonEscape(options.payloadSweep)).append("\",\n");
         builder.append("  \"incremental\": ").append(options.incremental).append(",\n");
+        builder.append("  \"primaryFindingCount\": ").append(options.primaryFindingCount).append(",\n");
+        builder.append("  \"applicationRiskCount\": ").append(options.applicationRiskCount).append(",\n");
+        builder.append("  \"highCount\": ").append(options.highCount).append(",\n");
+        builder.append("  \"criticalCount\": ").append(options.criticalCount).append(",\n");
+        builder.append("  \"agentAudit\": ");
+        appendAgentAuditJson(builder, agentAudit);
+        builder.append(",\n");
         builder.append("  \"results\": [\n");
         for(int i = 0; i < items.size(); i++){
             if(i > 0){
@@ -1693,22 +2179,108 @@ public class Agent {
         return builder.toString();
     }
 
-    private static String toJsonItem(int order, Class<?> clazz, DetectionResult detectionResult,
-                                     File classFile, File sourceFile, String status,
-                                     WebShellProfile profile,
-                                     List<RuntimeComponentScanner.ComponentDescriptor> runtimeComponents,
-                                     FindingClassification classification){
+    private static void appendAgentAuditJson(StringBuilder builder, AgentInventoryService.AgentAuditReport audit){
+        if(audit == null){
+            builder.append("null");
+            return;
+        }
+        builder.append("{\n");
+        builder.append("    \"jvmtiBytecodeReady\": ").append(audit.isJvmtiBytecodeReady()).append(",\n");
+        builder.append("    \"jvmtiInstanceReady\": ").append(audit.isJvmtiInstanceReady()).append(",\n");
+        builder.append("    \"probeStatus\": \"").append(jsonEscape(audit.getProbeStatus())).append("\",\n");
+        builder.append("    \"fullJvmInventoryAvailable\": ").append(audit.isFullJvmInventoryAvailable()).append(",\n");
+        builder.append("    \"instanceWalkMillis\": ").append(audit.getInstanceWalkMillis()).append(",\n");
+        builder.append("    \"instrumentationCount\": ").append(audit.getInstrumentationCount()).append(",\n");
+        builder.append("    \"suspiciousTransformerCount\": ").append(audit.getSuspiciousTransformers().size()).append(",\n");
+        builder.append("    \"benignApmTransformerCount\": ").append(audit.getBenignApmTransformers().size()).append(",\n");
+        builder.append("    \"tamperedHostCount\": ").append(audit.getTamperedHostHooks().size()).append(",\n");
+        builder.append("    \"benignApmHostCount\": ").append(audit.getBenignApmHostHooks().size()).append(",\n");
+        builder.append("    \"transformers\": [");
+        List<AgentInventoryService.TransformerRecord> transformers = audit.getTransformers();
+        for(int i = 0; i < transformers.size(); i++){
+            AgentInventoryService.TransformerRecord t = transformers.get(i);
+            if(i > 0){
+                builder.append(", ");
+            }
+            builder.append("{\"className\":\"").append(jsonEscape(safe(t.getClassName())))
+                    .append("\",\"identityHash\":\"").append(jsonEscape(safe(t.getIdentityHash())))
+                    .append("\",\"instrumentationHash\":\"").append(jsonEscape(safe(t.getInstrumentationHash())))
+                    .append("\",\"currentRadarInstrumentation\":").append(t.isCurrentRadarInstrumentation())
+                    .append(",\"manager\":\"").append(jsonEscape(safe(t.getManagerName())))
+                    .append("\",\"managerIndex\":").append(t.getManagerIndex())
+                    .append(",\"retransformable\":").append(t.isRetransformable())
+                    .append(",\"classLoaderName\":\"").append(jsonEscape(safe(t.getClassLoaderName())))
+                    .append("\",\"classLoaderHash\":\"").append(jsonEscape(safe(t.getClassLoaderHash())))
+                    .append("\",\"codeSource\":\"").append(jsonEscape(safe(t.getCodeSourceLocation())))
+                    .append("\",\"diskPresence\":\"").append(jsonEscape(String.valueOf(t.getDiskPresence())))
+                    .append("\",\"trustCategory\":\"").append(jsonEscape(String.valueOf(t.getTrustCategory())))
+                    .append("\",\"suspicious\":").append(t.isSuspiciousCandidate())
+                    .append("}");
+        }
+        builder.append("],\n");
+        builder.append("    \"hostHooks\": [");
+        List<AgentInventoryService.HostHookAudit> hostHooks = audit.getHostHooks();
+        for(int i = 0; i < hostHooks.size(); i++){
+            AgentInventoryService.HostHookAudit h = hostHooks.get(i);
+            LiveBytecodeAnalyzer.ProbeReport p = h.getProbe();
+            if(i > 0){
+                builder.append(", ");
+            }
+            builder.append("{\"className\":\"").append(jsonEscape(safe(h.getClassName())))
+                    .append("\",\"classLoaderHash\":\"").append(jsonEscape(safe(h.getClassLoaderHash())))
+                    .append("\",\"mode\":\"").append(jsonEscape(String.valueOf(h.getMode())))
+                    .append("\",\"tampered\":").append(h.isTampered())
+                    .append(",\"diskClassFound\":").append(h.isDiskClassFound())
+                    .append(",\"liveMethodDigest\":\"").append(jsonEscape(p == null ? "" : safe(p.getLiveMethodDigest())))
+                    .append("\",\"liveDiffersFromDisk\":").append(p != null && p.isLiveDiffersFromDisk())
+                    .append(",\"diskHasAgentHook\":").append(p != null && p.isDiskHasAgentHook())
+                    .append(",\"protectedShortCircuitHook\":").append(p != null && p.isProtectedShortCircuitHook())
+                    .append(",\"modifiedMethods\":");
+            appendStringArrayJson(builder, p == null ? null : p.getModifiedMethods());
+            builder.append(",\"helperClassNames\":");
+            appendStringArrayJson(builder, p == null ? null : p.getHelperClassNames());
+            builder.append(",\"inlineRiskyCalls\":");
+            appendStringArrayJson(builder, p == null ? null : p.getInlineRiskyCalls());
+            builder.append("}");
+        }
+        builder.append("]\n");
+        builder.append("  }");
+    }
+
+    private static void appendStringArrayJson(StringBuilder builder, List<String> values){
+        builder.append("[");
+        if(values != null){
+            for(int i = 0; i < values.size(); i++){
+                if(i > 0){
+                    builder.append(", ");
+                }
+                builder.append("\"").append(jsonEscape(values.get(i))).append("\"");
+            }
+        }
+        builder.append("]");
+    }
+
+    private static String toJsonItem(int order, ReportItem item){
+        Class<?> clazz = item.clazz;
+        DetectionResult detectionResult = item.detectionResult;
+        File classFile = item.classFile;
+        File sourceFile = item.sourceFile;
+        String status = item.status;
+        WebShellProfile profile = item.profile;
+        List<RuntimeComponentScanner.ComponentDescriptor> runtimeComponents = item.runtimeComponents;
+        FindingClassification classification = item.classification;
         StringBuilder builder = new StringBuilder();
         builder.append("    {\n");
         builder.append("      \"order\": ").append(order).append(",\n");
         builder.append("      \"className\": \"").append(jsonEscape(safeClassName(clazz))).append("\",\n");
+        builder.append("      \"classHash\": \"").append(jsonEscape(safeIdentityHash(clazz))).append("\",\n");
         builder.append("      \"classLoaderName\": \"").append(jsonEscape(safeClassLoaderName(clazz))).append("\",\n");
         builder.append("      \"classLoaderHash\": \"").append(jsonEscape(safeClassLoaderHash(clazz))).append("\",\n");
         builder.append("      \"superClass\": \"").append(jsonEscape(safeSuperClassName(clazz))).append("\",\n");
         builder.append("      \"interfaces\": \"").append(jsonEscape(safeInterfaceNames(clazz))).append("\",\n");
         builder.append("      \"classFile\": \"").append(jsonEscape(classFile.getAbsolutePath())).append("\",\n");
         builder.append("      \"sourceFile\": \"").append(jsonEscape(sourceFile.getAbsolutePath())).append("\",\n");
-        builder.append("      \"decompile\": \"").append(jsonEscape(decompileStatus(sourceFile))).append("\",\n");
+        builder.append("      \"decompile\": \"").append(jsonEscape(item.decompileStatus)).append("\",\n");
         builder.append("      \"codeSource\": \"").append(jsonEscape(safe(detectionResult.getLocation()))).append("\",\n");
         builder.append("      \"sha256\": \"").append(jsonEscape(safe(detectionResult.getSha256()))).append("\",\n");
         builder.append("      \"score\": ").append(detectionResult.getScore()).append(",\n");
@@ -1718,7 +2290,12 @@ public class Agent {
         builder.append("      \"memoryScore\": ").append(classification.getMemoryScore()).append(",\n");
         builder.append("      \"memoryConfidence\": \"").append(jsonEscape(classification.getMemoryConfidence())).append("\",\n");
         builder.append("      \"primaryFinding\": ").append(classification.isPrimaryFinding()).append(",\n");
-        builder.append("      \"status\": \"").append(status).append("\",\n");
+        builder.append("      \"status\": \"").append(jsonEscape(status)).append("\",\n");
+        builder.append("      \"reportGroupKey\": \"").append(jsonEscape(safe(item.reportGroupKey))).append("\",\n");
+        builder.append("      \"groupSize\": ").append(item.groupSize).append(",\n");
+        builder.append("      \"indexVisible\": ").append(item.indexVisible).append(",\n");
+        builder.append("      \"relatedTo\": \"").append(jsonEscape(safe(item.relatedTo))).append("\",\n");
+        builder.append("      \"relatedHelperCount\": ").append(item.relatedHelperCount).append(",\n");
         builder.append("      \"profile\": {\n");
         builder.append("        \"possibleType\": \"").append(jsonEscape(profile.getPossibleType())).append("\",\n");
         builder.append("        \"confidence\": \"").append(jsonEscape(profile.getConfidence())).append("\",\n");
@@ -1774,6 +2351,8 @@ public class Agent {
                         .append("\",\"name\":\"").append(jsonEscape(safe(descriptor.getName())))
                         .append("\",\"mapping\":\"").append(jsonEscape(safe(descriptor.getMapping())))
                         .append("\",\"detail\":\"").append(jsonEscape(safe(descriptor.getDetail())))
+                        .append("\",\"registryOwnerIdentity\":\"").append(jsonEscape(safe(descriptor.getRegistryOwnerIdentity())))
+                        .append("\",\"componentIdentity\":\"").append(jsonEscape(safe(descriptor.getComponentIdentity())))
                         .append("\",\"noCodeSource\":").append(descriptor.isNoCodeSource())
                         .append(",\"strong\":").append(descriptor.isStrong())
                         .append("}");
@@ -1782,21 +2361,29 @@ public class Agent {
         builder.append("]");
     }
 
-    private static String jsonEscape(String value){
+    static String jsonEscape(String value){
         if(value == null){
             return "";
         }
-        StringBuilder builder = new StringBuilder();
+        StringBuilder builder = new StringBuilder(value.length() + 16);
         for(int i = 0; i < value.length(); i++){
             char c = value.charAt(i);
-            if(c == '\\' || c == '"'){
-                builder.append('\\').append(c);
+            if(c == '\\'){
+                builder.append("\\\\");
+            }else if(c == '"'){
+                builder.append("\\\"");
+            }else if(c == '\b'){
+                builder.append("\\b");
+            }else if(c == '\f'){
+                builder.append("\\f");
             }else if(c == '\n'){
                 builder.append("\\n");
             }else if(c == '\r'){
                 builder.append("\\r");
             }else if(c == '\t'){
                 builder.append("\\t");
+            }else if(c < 0x20){
+                appendUnicodeEscape(builder, c);
             }else{
                 builder.append(c);
             }
@@ -1804,169 +2391,55 @@ public class Agent {
         return builder.toString();
     }
 
-    private static List<TransformerDescriptor> findRegisteredTransformers(Instrumentation ins){
-        List<TransformerDescriptor> descriptors = new ArrayList<TransformerDescriptor>();
-        if(ins == null){
-            return descriptors;
-        }
-        collectTransformers(ins, "mTransformerManager", false, descriptors);
-        collectTransformers(ins, "mRetransfomableTransformerManager", true, descriptors);
-        collectTransformers(ins, "mRetransformableTransformerManager", true, descriptors);
-        return descriptors;
-    }
-
-    private static void collectTransformers(Instrumentation ins, String fieldName, boolean defaultRetransformable, List<TransformerDescriptor> descriptors){
-        try{
-            Field field = findField(ins.getClass(), fieldName);
-            if(field == null){
-                return;
-            }
-            field.setAccessible(true);
-            Object manager = field.get(ins);
-            if(manager == null){
-                return;
-            }
-            boolean retransformable = resolveRetransformable(manager, defaultRetransformable);
-            Object[] transformerInfos = getTransformerInfos(manager);
-            if(transformerInfos == null){
-                return;
-            }
-            for(int i = 0; i < transformerInfos.length; i++){
-                Object transformer = getTransformer(transformerInfos[i]);
-                if(transformer instanceof ClassFileTransformer && !containsTransformer(descriptors, transformer)){
-                    descriptors.add(new TransformerDescriptor((ClassFileTransformer) transformer, retransformable, fieldName, i));
-                }
-            }
-        }catch (Throwable e){
-            LogUtils.logit("read transformer manager failed, field: " + fieldName + ", reason: " + e.getClass().getName() + ": " + e.getMessage());
-        }
-    }
-
-    private static Object[] getTransformerInfos(Object manager) throws Exception {
-        try{
-            Method method = manager.getClass().getDeclaredMethod("getSnapshotTransformerList");
-            method.setAccessible(true);
-            Object value = method.invoke(manager);
-            if(value instanceof Object[]){
-                return (Object[]) value;
-            }
-        }catch (NoSuchMethodException ignored){
-        }
-        Field field = findField(manager.getClass(), "mTransformerList");
-        if(field == null){
-            return null;
-        }
-        field.setAccessible(true);
-        Object value = field.get(manager);
-        if(value instanceof Object[]){
-            return (Object[]) value;
-        }
-        return null;
-    }
-
-    private static Object getTransformer(Object transformerInfo) throws Exception {
-        if(transformerInfo == null){
-            return null;
-        }
-        try{
-            Method method = transformerInfo.getClass().getDeclaredMethod("getTransformer");
-            method.setAccessible(true);
-            return method.invoke(transformerInfo);
-        }catch (NoSuchMethodException ignored){
-        }
-        Field field = findField(transformerInfo.getClass(), "mTransformer");
-        if(field == null){
-            return null;
-        }
-        field.setAccessible(true);
-        return field.get(transformerInfo);
-    }
-
-    private static boolean resolveRetransformable(Object manager, boolean defaultValue){
-        try{
-            Field field = findField(manager.getClass(), "mIsRetransformable");
-            if(field != null){
-                field.setAccessible(true);
-                return field.getBoolean(manager);
-            }
-        }catch (Throwable ignored){
-        }
-        return defaultValue;
-    }
-
-    private static Field findField(Class<?> type, String name){
-        Class<?> current = type;
-        while(current != null){
-            try{
-                return current.getDeclaredField(name);
-            }catch (NoSuchFieldException ignored){
-                current = current.getSuperclass();
-            }
-        }
-        return null;
-    }
-
-    private static boolean containsTransformer(List<TransformerDescriptor> descriptors, Object transformer){
-        for(int i = 0; i < descriptors.size(); i++){
-            if(descriptors.get(i).transformer == transformer){
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static boolean hasRetransformableTransformer(List<TransformerDescriptor> descriptors){
-        if(descriptors == null){
-            return false;
-        }
-        for(int i = 0; i < descriptors.size(); i++){
-            TransformerDescriptor descriptor = descriptors.get(i);
-            if(descriptor != null && descriptor.retransformable){
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static Map<Class<?>, List<TransformerDescriptor>> groupTransformersByClass(List<TransformerDescriptor> descriptors){
-        Map<Class<?>, List<TransformerDescriptor>> grouped = new LinkedHashMap<Class<?>, List<TransformerDescriptor>>();
-        if(descriptors == null){
+    private static Map<Class<?>, List<AgentInventoryService.TransformerRecord>> groupTransformerRecordsByClass(
+            List<AgentInventoryService.TransformerRecord> records){
+        Map<Class<?>, List<AgentInventoryService.TransformerRecord>> grouped =
+                new LinkedHashMap<Class<?>, List<AgentInventoryService.TransformerRecord>>();
+        if(records == null){
             return grouped;
         }
-        for(int i = 0; i < descriptors.size(); i++){
-            TransformerDescriptor descriptor = descriptors.get(i);
-            Class<?> transformerClass = descriptor.getTransformerClass();
+        for(int i = 0; i < records.size(); i++){
+            AgentInventoryService.TransformerRecord record = records.get(i);
+            Class<?> transformerClass = record.getTransformerClass();
             if(transformerClass == null){
                 continue;
             }
-            List<TransformerDescriptor> values = grouped.get(transformerClass);
+            List<AgentInventoryService.TransformerRecord> values = grouped.get(transformerClass);
             if(values == null){
-                values = new ArrayList<TransformerDescriptor>();
+                values = new ArrayList<AgentInventoryService.TransformerRecord>();
                 grouped.put(transformerClass, values);
             }
-            values.add(descriptor);
+            values.add(record);
         }
         return grouped;
     }
 
-    private static void writeRegisteredTransformers(File file, List<TransformerDescriptor> descriptors){
+    private static void writeRegisteredTransformers(File file, AgentInventoryService.AgentAuditReport audit){
         StringBuilder builder = new StringBuilder();
-        builder.append("[*] Format: [index | transformer-class | transformer-hashcode | retransformable | manager | manager-index | classloader | classloader-hashcode | codeSource]\n");
-        if(descriptors == null || descriptors.isEmpty()){
+        builder.append("[*] JVMTI Bytecode Probe: ").append(audit != null && audit.isJvmtiBytecodeReady())
+                .append(" (").append(audit == null ? "unavailable" : TerminalTextEscaper.escape(audit.getProbeStatus())).append(")\n");
+        builder.append("[*] InstrumentationImpl Count: ").append(audit == null ? 0 : audit.getInstrumentationCount())
+                .append(" (fullJvm=").append(audit != null && audit.isFullJvmInventoryAvailable())
+                .append(", walkMs=").append(audit == null ? -1L : audit.getInstanceWalkMillis()).append(")\n");
+        builder.append("[*] Format: [index | transformer-class | transformer-hashcode | trustCategory | diskPresence | retransformable | inst-hash | manager | manager-index | classloader | classloader-hashcode | codeSource]\n");
+        List<AgentInventoryService.TransformerRecord> records = audit == null ? null : audit.getTransformers();
+        if(records == null || records.isEmpty()){
             builder.append("[empty]\n");
         }else{
-            for(int i = 0; i < descriptors.size(); i++){
-                TransformerDescriptor descriptor = descriptors.get(i);
-                Class<?> transformerClass = descriptor.getTransformerClass();
+            for(int i = 0; i < records.size(); i++){
+                AgentInventoryService.TransformerRecord rec = records.get(i);
                 builder.append(i + 1)
-                        .append(" | ").append(transformerClass == null ? "null" : transformerClass.getName())
-                        .append(" | ").append(Integer.toHexString(System.identityHashCode(descriptor.transformer)))
-                        .append(" | ").append(descriptor.retransformable)
-                        .append(" | ").append(descriptor.managerName)
-                        .append(" | ").append(descriptor.managerIndex)
-                        .append(" | ").append(transformerClass == null ? "" : safeClassLoaderName(transformerClass))
-                        .append(" | ").append(transformerClass == null ? "" : safeClassLoaderHash(transformerClass))
-                        .append(" | ").append(transformerClass == null ? "" : safe(DetectionContext.fromClass(transformerClass).getLocation()))
+                        .append(" | ").append(TerminalTextEscaper.escape(safe(rec.getClassName())))
+                        .append(" | ").append(safe(rec.getIdentityHash()))
+                        .append(" | ").append(rec.getTrustCategory())
+                        .append(" | ").append(rec.getDiskPresence())
+                        .append(" | ").append(rec.isRetransformable())
+                        .append(" | ").append(safe(rec.getInstrumentationHash()))
+                        .append(" | ").append(safe(rec.getManagerName()))
+                        .append(" | ").append(rec.getManagerIndex())
+                        .append(" | ").append(TerminalTextEscaper.escape(safe(rec.getClassLoaderName())))
+                        .append(" | ").append(safe(rec.getClassLoaderHash()))
+                        .append(" | ").append(TerminalTextEscaper.escape(safe(rec.getCodeSourceLocation())))
                         .append("\n");
             }
         }
@@ -2125,7 +2598,18 @@ public class Agent {
                 return;
             }
             terminal = true;
-            ScanStatusWriter.write(outputDirectory, state, startedAt, System.currentTimeMillis(), partial, message);
+            Map<String, String> summary = new LinkedHashMap<String, String>();
+            summary.put("reportedCount", String.valueOf(options.reportedCount));
+            summary.put("primaryFindingCount", String.valueOf(options.primaryFindingCount));
+            summary.put("applicationRiskCount", String.valueOf(options.applicationRiskCount));
+            summary.put("highCount", String.valueOf(options.highCount));
+            summary.put("criticalCount", String.valueOf(options.criticalCount));
+            summary.put("tamperedHostCount", String.valueOf(options.tamperedHostCount));
+            summary.put("benignApmHostCount", String.valueOf(options.benignApmHostCount));
+            summary.put("suspiciousTransformerCount", String.valueOf(options.suspiciousTransformerCount));
+            summary.put("jvmtiBytecodeReady", String.valueOf(options.jvmtiBytecodeReady));
+            summary.put("bytecodeCaptureMethod", safe(options.bytecodeCaptureMethod));
+            ScanStatusWriter.write(outputDirectory, state, startedAt, System.currentTimeMillis(), partial, message, summary);
         }
 
         private synchronized void update(String state, String message) {
@@ -2156,6 +2640,7 @@ public class Agent {
         private final DetectionResult detectionResult;
         private final File classFile;
         private final File sourceFile;
+        private final String decompileStatus;
         private final String status;
         private final WebShellProfile profile;
         private final List<RuntimeComponentScanner.ComponentDescriptor> runtimeComponents;
@@ -2170,36 +2655,19 @@ public class Agent {
         private final List<ReportItem> groupedItems = new ArrayList<ReportItem>();
 
         private ReportItem(Class<?> clazz, DetectionResult detectionResult, File classFile, File sourceFile,
-                           String status, WebShellProfile profile,
+                           String decompileStatus, String status, WebShellProfile profile,
                            List<RuntimeComponentScanner.ComponentDescriptor> runtimeComponents,
                            FindingClassification classification, int originalOrder) {
             this.clazz = clazz;
             this.detectionResult = detectionResult;
             this.classFile = classFile;
             this.sourceFile = sourceFile;
+            this.decompileStatus = decompileStatus == null ? "failed" : decompileStatus;
             this.status = status;
             this.profile = profile;
             this.runtimeComponents = runtimeComponents;
             this.classification = classification;
             this.originalOrder = originalOrder;
-        }
-    }
-
-    private static final class TransformerDescriptor {
-        private final ClassFileTransformer transformer;
-        private final boolean retransformable;
-        private final String managerName;
-        private final int managerIndex;
-
-        private TransformerDescriptor(ClassFileTransformer transformer, boolean retransformable, String managerName, int managerIndex) {
-            this.transformer = transformer;
-            this.retransformable = retransformable;
-            this.managerName = managerName;
-            this.managerIndex = managerIndex;
-        }
-
-        private Class<?> getTransformerClass(){
-            return transformer == null ? null : transformer.getClass();
         }
     }
 
@@ -2218,12 +2686,27 @@ public class Agent {
         private String scanMode = "standard";
         private boolean deepForce = false;
         private int deepConfirmThreshold = 512;
+        private boolean noAgentWalk = false;
+        private int loadedClassCount;
+        private int scannedClassCount;
+        private int bytecodeCapturedCount;
+        private String bytecodeCaptureMethod = "retransform-fallback";
+        private String captureSideEffectBoundary = "";
         private int standardCandidateCount;
         private int totalCandidateCount;
         private int additionalCandidateCount;
         private long captureElapsedMs;
         private long deepPlanningElapsedMs;
         private String candidatePlanSummary = "";
+        private int reportedCount;
+        private int primaryFindingCount;
+        private int applicationRiskCount;
+        private int highCount;
+        private int criticalCount;
+        private int tamperedHostCount;
+        private int benignApmHostCount;
+        private int suspiciousTransformerCount;
+        private boolean jvmtiBytecodeReady;
 
         private boolean isPayloadSweepAll(){
             return "all".equalsIgnoreCase(payloadSweep);
@@ -2302,6 +2785,8 @@ public class Agent {
                     options.scanMode = "deep".equalsIgnoreCase(value) ? "deep" : "standard";
                 }else if("deepForce".equals(key)){
                     options.deepForce = "true".equalsIgnoreCase(value);
+                }else if("noAgentWalk".equals(key)){
+                    options.noAgentWalk = "true".equalsIgnoreCase(value);
                 }else if("deepConfirmThreshold".equals(key)){
                     try{
                         options.deepConfirmThreshold = Integer.parseInt(value);

@@ -7,6 +7,7 @@ import com.rynez.javashellradar.detector.Evidence;
 
 import java.lang.annotation.Annotation;
 import java.lang.reflect.Method;
+
 import org.objectweb.asm.AnnotationVisitor;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
@@ -43,71 +44,15 @@ public class AnnotationDetector implements Detector {
     }
 
     public void detect(DetectionContext context, DetectionResult result) {
-        if (context == null || context.getTargetClass() == null) {
+        if (context == null || result == null || result.getTags().contains("annotation")) {
             return;
         }
-        if (result != null && result.getTags().contains("annotation")) {
+        if (detectBytecode(context.getBytecode(), result)) {
             return;
         }
-        byte[] bytecode = context.getBytecode();
-        if (bytecode != null && bytecode.length > 0) {
-            try {
-                detectBytecode(bytecode, result);
-                return;
-            } catch (Throwable ignored) {
-                // Fall back to reflection only when class-file parsing is unavailable.
-            }
+        if (context.getTargetClass() == null) {
+            return;
         }
-        detectReflection(context, result);
-    }
-
-    private void detectBytecode(byte[] bytecode, final DetectionResult result) {
-        final String[] classAnnotation = new String[1];
-        final String[] methodAnnotation = new String[2];
-        ClassReader reader = new ClassReader(bytecode);
-        reader.accept(new ClassVisitor(Opcodes.ASM9) {
-            public AnnotationVisitor visitAnnotation(String descriptor, boolean visible) {
-                String name = annotationName(descriptor);
-                if (classAnnotation[0] == null && isRiskAnnotation(name)) {
-                    classAnnotation[0] = name;
-                }
-                return null;
-            }
-
-            public MethodVisitor visitMethod(int access, final String name, String descriptor,
-                                             String signature, String[] exceptions) {
-                return new MethodVisitor(Opcodes.ASM9) {
-                    public AnnotationVisitor visitAnnotation(String descriptor, boolean visible) {
-                        String annotation = annotationName(descriptor);
-                        if (methodAnnotation[0] == null && isRiskAnnotation(annotation)) {
-                            methodAnnotation[0] = name;
-                            methodAnnotation[1] = annotation;
-                        }
-                        return null;
-                    }
-                };
-            }
-        }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
-        if (classAnnotation[0] != null) {
-            result.addEvidence(new Evidence(getName(), "spring-web-annotation",
-                    "Class declares web mapping annotation: " + classAnnotation[0],
-                    5, "annotation"));
-        } else if (methodAnnotation[0] != null) {
-            result.addEvidence(new Evidence(getName(), "spring-web-method-annotation",
-                    "Method declares web mapping annotation: " + methodAnnotation[0] + " -> " + methodAnnotation[1],
-                    5, "annotation"));
-        }
-    }
-
-    private static String annotationName(String descriptor) {
-        try {
-            return Type.getType(descriptor).getClassName();
-        } catch (Throwable ignored) {
-            return "";
-        }
-    }
-
-    private void detectReflection(DetectionContext context, DetectionResult result) {
         try {
             Annotation[] annotations = context.getTargetClass().getDeclaredAnnotations();
             for (int i = 0; i < annotations.length; i++) {
@@ -133,6 +78,56 @@ public class AnnotationDetector implements Detector {
                 }
             }
         } catch (Throwable ignored) {
+        }
+    }
+
+    private boolean detectBytecode(byte[] bytecode, final DetectionResult result) {
+        if (bytecode == null || bytecode.length == 0) {
+            return false;
+        }
+        final boolean[] matched = new boolean[] { false };
+        try {
+            new ClassReader(bytecode).accept(new ClassVisitor(Opcodes.ASM9) {
+                public AnnotationVisitor visitAnnotation(String descriptor, boolean visible) {
+                    if (!matched[0] && isRiskDescriptor(descriptor)) {
+                        result.addEvidence(new Evidence(getName(), "spring-web-annotation",
+                                "Class declares web mapping annotation: " + Type.getType(descriptor).getClassName(),
+                                5, "annotation"));
+                        matched[0] = true;
+                    }
+                    return null;
+                }
+
+                public MethodVisitor visitMethod(int access, final String name, String descriptor,
+                                                 String signature, String[] exceptions) {
+                    return new MethodVisitor(Opcodes.ASM9) {
+                        public AnnotationVisitor visitAnnotation(String annotationDescriptor, boolean visible) {
+                            if (!matched[0] && isRiskDescriptor(annotationDescriptor)) {
+                                result.addEvidence(new Evidence(getName(), "spring-web-method-annotation",
+                                        "Method declares web mapping annotation: " + name + " -> "
+                                                + Type.getType(annotationDescriptor).getClassName(),
+                                        5, "annotation"));
+                                matched[0] = true;
+                            }
+                            return null;
+                        }
+                    };
+                }
+            }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+        } catch (Throwable ignored) {
+            return false;
+        }
+        return matched[0];
+    }
+
+    private boolean isRiskDescriptor(String descriptor) {
+        if (descriptor == null || descriptor.length() < 3) {
+            return false;
+        }
+        try {
+            return isRiskAnnotation(Type.getType(descriptor).getClassName());
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 

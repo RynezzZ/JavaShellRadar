@@ -6,10 +6,18 @@ import com.rynez.javashellradar.detector.Detector;
 import com.rynez.javashellradar.detector.Evidence;
 
 import java.io.File;
+import java.io.InputStream;
+import java.net.URI;
 import java.net.URL;
+import java.util.Enumeration;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 
 public class CodeSourceVerifierDetector implements Detector {
     private static final int TRUSTED_DISCOUNT = -35;
@@ -17,6 +25,10 @@ public class CodeSourceVerifierDetector implements Detector {
     private static final int TRUSTED_FRAMEWORK_INFRASTRUCTURE_DISCOUNT = -50;
     private static final int PLAIN_GENERATED_JSP_DISCOUNT = -40;
     private static final int MISSING_CLASS_SCORE = 20;
+    private static final int MAX_CACHED_ARCHIVES = 256;
+
+    // Per-scan entry-name cache so fat JARs and nested Spring Boot JARs are indexed at most once.
+    private final Map<String, Set<String>> archiveClassEntryCache = new HashMap<String, Set<String>>();
 
     public String getName() {
         return "code-source";
@@ -37,34 +49,33 @@ public class CodeSourceVerifierDetector implements Detector {
                     PLAIN_GENERATED_JSP_DISCOUNT, "codesource.generated-jsp"));
             return;
         }
-        Verification verification = verify(location, className);
-        boolean matchedLocalClass = verification.status == VerificationStatus.MATCHED_ARCHIVE
-                || verification.status == VerificationStatus.MATCHED_DIRECTORY;
-        boolean bytecodeMismatch = matchedLocalClass && context.isCodeSourceBytecodeCompared()
+        boolean bytecodeMismatch = context.isCodeSourceBytecodeCompared()
                 && !context.isCodeSourceBytecodeMatch();
-        if (matchedLocalClass && context.isCodeSourceBytecodeCompared()) {
-            if (bytecodeMismatch) {
-                result.addEvidence(new Evidence(getName(), "memory-disk-bytecode-mismatch",
-                        "Captured bytecode differs from the matching CodeSource class entry",
-                        0, "codesource.modified"));
-            } else {
-                result.addEvidence(new Evidence(getName(), "memory-disk-bytecode-match",
-                        "Captured bytecode is semantically equivalent to the matching CodeSource class entry",
-                        0, "codesource.memory-match"));
-            }
+        Verification verification;
+        if (context.isCodeSourceBytecodeCompared() && !bytecodeMismatch && isLocalArchiveLocation(location)) {
+            verification = Verification.matchedArchive(location + "!/" + className.replace('.', '/') + ".class");
+        } else {
+            verification = verify(location, className);
+        }
+        if (context.isCodeSourceBytecodeCompared()) {
+            result.addEvidence(new Evidence(getName(),
+                    bytecodeMismatch ? "memory-disk-bytecode-mismatch" : "memory-disk-bytecode-match",
+                    bytecodeMismatch
+                            ? "Captured bytecode differs semantically from the matching CodeSource class"
+                            : "Captured bytecode is semantically equivalent to the matching CodeSource class",
+                    0, bytecodeMismatch ? "codesource.modified" : "codesource.memory-match"));
         }
         if (verification.status == VerificationStatus.MATCHED_ARCHIVE) {
             if (isGeneratedJspClass(className)) {
                 return;
             }
-            boolean suppressDiscount = context.isSuppressTrustedCodeSourceDiscount() && !context.isCodeSourceBytecodeMatch();
-            int discount = suppressDiscount ? 0
+            int discount = (bytecodeMismatch || context.isSuppressTrustedCodeSourceDiscount()) ? 0
                     : (hasStrongRuntimeEvidence(result) ? TRUSTED_WEAK_DISCOUNT : TRUSTED_DISCOUNT);
             result.addEvidence(new Evidence(getName(), "local-class-verified",
                     "CodeSource contains matching class entry: " + verification.detail,
                     discount, "codesource.trusted"));
-            if (!bytecodeMismatch && !suppressDiscount
-                    && isTrustedFrameworkInfrastructure(context, className, result, verification.detail)) {
+            if (!bytecodeMismatch && !context.isSuppressTrustedCodeSourceDiscount()
+                    && isTrustedFrameworkInfrastructure(className, result, verification.detail)) {
                 result.addEvidence(new Evidence(getName(), "verified-framework-infrastructure",
                         "Verified framework infrastructure class is de-prioritized: " + className,
                         TRUSTED_FRAMEWORK_INFRASTRUCTURE_DISCOUNT, "codesource.framework"));
@@ -74,11 +85,14 @@ public class CodeSourceVerifierDetector implements Detector {
         if (verification.status == VerificationStatus.MATCHED_DIRECTORY && isGeneratedJspClass(className)) {
             return;
         }
-        if (verification.status == VerificationStatus.MISSING) {
-            if (isTrustedGeneratedFrameworkClass(className) && !hasStrongRuntimeEvidence(result)) {
+        if (verification.status == VerificationStatus.MISSING && !context.isCodeSourceBytecodeCompared()) {
+            if (isTrustedGeneratedFrameworkClass(className, context.getTargetClass()) && !hasStrongRuntimeEvidence(result)) {
                 return;
             }
-            if (isRuntimeGeneratedClassName(className) && !hasRiskyRuntimeShape(result)) {
+            if (isRuntimeGeneratedClassName(className, context.getTargetClass()) && !hasRiskyRuntimeShape(result)) {
+                return;
+            }
+            if (!hasStrongRuntimeEvidence(result) && hasVerifiedGeneratedHostClass(location, className, context.getTargetClass())) {
                 return;
             }
             result.addEvidence(new Evidence(getName(), "local-class-missing",
@@ -124,7 +138,7 @@ public class CodeSourceVerifierDetector implements Detector {
                 || "super-class".equals(detector);
     }
 
-    private static Verification verify(String location, String className) {
+    private Verification verify(String location, String className) {
         SourceLocation source = parseSourceLocation(location);
         if (source == null || source.file == null || !source.file.exists()) {
             return Verification.unknown(location);
@@ -138,8 +152,8 @@ public class CodeSourceVerifierDetector implements Detector {
             return Verification.missing(classFile.getAbsolutePath());
         }
         String lowerName = source.file.getName().toLowerCase();
-        if (lowerName.endsWith(".jar") || lowerName.endsWith(".zip")) {
-            return verifyJar(source.file, source.entryPrefix, classEntry);
+        if (lowerName.endsWith(".jar") || lowerName.endsWith(".zip") || lowerName.endsWith(".war")) {
+            return verifyJar(source.file, source.nestedArchiveEntry, source.entryPrefix, classEntry);
         }
         if (source.file.isFile() && source.file.getName().equals(className.substring(className.lastIndexOf('.') + 1) + ".class")) {
             return Verification.matchedDirectory(source.file.getAbsolutePath());
@@ -147,16 +161,47 @@ public class CodeSourceVerifierDetector implements Detector {
         return Verification.unknown(source.file.getAbsolutePath());
     }
 
-    private static Verification verifyJar(File jarFile, String entryPrefix, String classEntry) {
+    private Verification verifyJar(File jarFile, String nestedArchiveEntry, String entryPrefix, String classEntry) {
+        String entryName = normalizeEntry(entryPrefix, classEntry);
+        boolean nested = nestedArchiveEntry != null && nestedArchiveEntry.length() > 0;
+        String archiveKey = nested
+                ? jarFile.getAbsolutePath() + "!/" + nestedArchiveEntry
+                : jarFile.getAbsolutePath();
+        String detail = archiveKey + "!/" + entryName;
+
+        Set<String> cached = archiveClassEntryCache.get(archiveKey);
+        if (cached != null) {
+            return cached.contains(entryName)
+                    ? Verification.matchedArchive(detail)
+                    : Verification.missing(detail);
+        }
+
         JarFile jar = null;
         try {
             jar = new JarFile(jarFile);
-            String entryName = normalizeEntry(entryPrefix, classEntry);
+            if (nested) {
+                JarEntry nestedEntry = jar.getJarEntry(nestedArchiveEntry);
+                if (nestedEntry == null) {
+                    return Verification.missing(detail);
+                }
+                Set<String> entries = readZipClassEntries(jar.getInputStream(nestedEntry));
+                rememberArchiveEntries(archiveKey, entries);
+                return entries.contains(entryName)
+                        ? Verification.matchedArchive(detail)
+                        : Verification.missing(detail);
+            }
+            if (archiveClassEntryCache.size() < MAX_CACHED_ARCHIVES) {
+                Set<String> entries = readJarClassEntries(jar);
+                rememberArchiveEntries(archiveKey, entries);
+                return entries.contains(entryName)
+                        ? Verification.matchedArchive(detail)
+                        : Verification.missing(detail);
+            }
             JarEntry entry = jar.getJarEntry(entryName);
             if (entry != null) {
-                return Verification.matchedArchive(jarFile.getAbsolutePath() + "!/" + entryName);
+                return Verification.matchedArchive(detail);
             }
-            return Verification.missing(jarFile.getAbsolutePath() + "!/" + entryName);
+            return Verification.missing(detail);
         } catch (Throwable ignored) {
             return Verification.unknown(jarFile.getAbsolutePath());
         } finally {
@@ -169,26 +214,135 @@ public class CodeSourceVerifierDetector implements Detector {
         }
     }
 
+    private void rememberArchiveEntries(String key, Set<String> entries) {
+        if (archiveClassEntryCache.size() < MAX_CACHED_ARCHIVES) {
+            archiveClassEntryCache.put(key, entries);
+        }
+    }
+
+    private static Set<String> readJarClassEntries(JarFile jar) {
+        Set<String> entries = new HashSet<String>();
+        Enumeration<JarEntry> enumeration = jar.entries();
+        while (enumeration.hasMoreElements()) {
+            JarEntry entry = enumeration.nextElement();
+            if (!entry.isDirectory()) {
+                addClassEntry(entries, entry.getName());
+            }
+        }
+        return entries;
+    }
+
+    private static Set<String> readZipClassEntries(InputStream input) throws Exception {
+        Set<String> entries = new HashSet<String>();
+        ZipInputStream zip = new ZipInputStream(input);
+        try {
+            ZipEntry entry;
+            while ((entry = zip.getNextEntry()) != null) {
+                if (!entry.isDirectory()) {
+                    addClassEntry(entries, entry.getName());
+                }
+            }
+            return entries;
+        } finally {
+            try {
+                zip.close();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void addClassEntry(Set<String> entries, String name) {
+        if (name == null || !name.endsWith(".class")) {
+            return;
+        }
+        entries.add(name);
+        if (name.startsWith("META-INF/versions/")) {
+            int slash = name.indexOf('/', "META-INF/versions/".length());
+            if (slash > 0 && slash + 1 < name.length()) {
+                entries.add(name.substring(slash + 1));
+            }
+        }
+    }
+
+    private static boolean isLocalArchiveLocation(String location) {
+        if (location == null || location.length() == 0) {
+            return false;
+        }
+        String lower = location.toLowerCase();
+        if (lower.startsWith("jar:file:") || lower.startsWith("jar:nested:") || lower.startsWith("nested:")) {
+            return true;
+        }
+        return lower.startsWith("file:")
+                && (lower.endsWith(".jar") || lower.endsWith(".zip") || lower.endsWith(".war"));
+    }
+
     private static SourceLocation parseSourceLocation(String location) {
         String raw = location;
         if (raw.startsWith("jar:")) {
             raw = raw.substring("jar:".length());
         }
-        String entryPrefix = "";
+        String nestedPart = "";
         int bang = raw.indexOf('!');
         if (bang >= 0) {
-            entryPrefix = parseEntryPrefix(raw.substring(bang + 1));
+            nestedPart = raw.substring(bang + 1);
             raw = raw.substring(0, bang);
         }
         try {
-            URL url = new URL(raw);
-            if (!"file".equalsIgnoreCase(url.getProtocol())) {
-                return null;
+            File file;
+            if (raw.startsWith("nested:")) {
+                file = parseNestedPath(raw.substring("nested:".length()));
+                if (file == null) {
+                    return null;
+                }
+            } else {
+                URL url = new URL(raw);
+                if (!"file".equalsIgnoreCase(url.getProtocol())) {
+                    return null;
+                }
+                file = new File(url.toURI());
             }
-            return new SourceLocation(new File(url.toURI()), entryPrefix);
+            return buildSourceLocation(file, nestedPart);
         } catch (Throwable ignored) {
             return null;
         }
+    }
+
+    private static File parseNestedPath(String nestedPath) {
+        if (nestedPath == null || nestedPath.length() == 0) {
+            return null;
+        }
+        String path = nestedPath;
+        while (path.length() > 1 && path.endsWith("/")) {
+            path = path.substring(0, path.length() - 1);
+        }
+        try {
+            URI uri = new URL("file:" + path).toURI();
+            return new File(uri);
+        } catch (Throwable ignored) {
+            return new File(path);
+        }
+    }
+
+    private static SourceLocation buildSourceLocation(File file, String suffix) {
+        if (suffix == null || suffix.length() == 0) {
+            return new SourceLocation(file, "", "");
+        }
+        String value = suffix;
+        while (value.startsWith("/")) {
+            value = value.substring(1);
+        }
+        String first = value;
+        String rest = "";
+        int nestedBang = value.indexOf('!');
+        if (nestedBang >= 0) {
+            first = value.substring(0, nestedBang);
+            rest = value.substring(nestedBang + 1);
+        }
+        String lowerFirst = first.toLowerCase();
+        if (lowerFirst.endsWith(".jar") || lowerFirst.endsWith(".zip") || lowerFirst.endsWith(".war")) {
+            return new SourceLocation(file, first, parseEntryPrefix(rest));
+        }
+        return new SourceLocation(file, "", parseEntryPrefix(first));
     }
 
     private static String parseEntryPrefix(String suffix) {
@@ -225,56 +379,115 @@ public class CodeSourceVerifierDetector implements Detector {
                 || tags.contains("bcel")
                 || tags.contains("defineClass")
                 || tags.contains("command")
+                || tags.contains("script")
+                || tags.contains("tunnel")
+                || tags.contains("behavior.tunnel")
+                || tags.contains("behavior.proxy")
+                || tags.contains("behavior.exec")
+                || tags.contains("behavior.reflect")
+                || tags.contains("behavior.unsafe")
                 || tags.contains("agent")
                 || tags.contains("agent.hook")
                 || tags.contains("agent.injector")
+                || tags.contains("class-name.spoof")
+                || tags.contains("obfuscation")
+                || tags.contains("obfuscation.indy")
                 || tags.contains("tomcat.api")
-                || tags.contains("source");
+                || tags.contains("tongweb.api")
+                || tags.contains("weblogic.api")
+                || tags.contains("jsp.api");
     }
 
-    private static boolean isTrustedFrameworkInfrastructure(DetectionContext context, String className,
-                                                              DetectionResult result, String detail) {
+    private static boolean isTrustedFrameworkInfrastructure(String className, DetectionResult result, String detail) {
         if (className == null || result == null) {
             return false;
         }
-        if (!isTrustedInfrastructureClass(context, className, detail)) {
+        if (!isTrustedInfrastructureClass(className, detail)) {
             return false;
         }
         Set<String> tags = result.getTags();
         return !tags.contains("payload")
                 && !tags.contains("defineClass")
                 && !tags.contains("command")
+                && !tags.contains("script")
+                && !tags.contains("tunnel")
+                && !tags.contains("behavior.tunnel")
+                && !tags.contains("behavior.proxy")
+                && !tags.contains("behavior.exec")
                 && !tags.contains("agent")
                 && !tags.contains("agent.hook")
                 && !tags.contains("agent.injector")
                 && !tags.contains("transformer")
+                && !tags.contains("class-name.spoof")
+                && !tags.contains("obfuscation")
+                && !tags.contains("obfuscation.indy")
                 && !tags.contains("runtime.component.no-location")
                 && !tags.contains("bcel")
                 && !tags.contains("deserialize");
     }
 
-    private static boolean isTrustedInfrastructureClass(DetectionContext context, String className, String detail) {
-        String normalized = detail == null ? "" : detail.replace('\\', '/').toLowerCase();
-        if ("org.apache.jasper.servlet.JspServlet".equals(className)) {
-            return context != null && context.isCodeSourceBytecodeCompared() && context.isCodeSourceBytecodeMatch()
-                    && (normalized.indexOf("tomcat-embed-jasper") >= 0
-                    || normalized.indexOf("/org/apache/jasper/") >= 0);
-        }
+    private static boolean isTrustedInfrastructureClass(String className, String detail) {
         if (className.startsWith("io.netty.") || className.startsWith("reactor.netty.")) {
             return true;
         }
-        if (!className.startsWith("org.springframework.web.") && !className.startsWith("org.springframework.http.")) {
+        boolean springWeb = className.startsWith("org.springframework.web.")
+                || className.startsWith("org.springframework.http.")
+                || className.startsWith("org.springframework.boot.web.")
+                || className.startsWith("org.springframework.boot.webflux.")
+                || className.startsWith("org.springframework.boot.autoconfigure.web.")
+                || className.startsWith("org.springframework.security.web.");
+        if (!springWeb) {
             return false;
         }
+        String normalized = detail == null ? "" : detail.replace('\\', '/').toLowerCase();
         return normalized.indexOf("/org/springframework/") >= 0
                 || normalized.indexOf("/spring-web/") >= 0
                 || normalized.indexOf("/spring-webflux/") >= 0
                 || normalized.indexOf("spring-web-") >= 0
-                || normalized.indexOf("spring-webflux-") >= 0;
+                || normalized.indexOf("spring-webflux-") >= 0
+                || normalized.indexOf("spring-boot-") >= 0
+                || normalized.indexOf("spring-security-") >= 0;
     }
 
-    private static boolean isTrustedGeneratedFrameworkClass(String className) {
-        if (className == null || !isRuntimeGeneratedClassName(className)) {
+    private boolean hasVerifiedGeneratedHostClass(String location, String className, Class targetClass) {
+        String hostClassName = extractGeneratedHostClassName(className, targetClass);
+        if (hostClassName == null || hostClassName.length() == 0) {
+            return false;
+        }
+        Verification hostVerification = verify(location, hostClassName);
+        return hostVerification.status == VerificationStatus.MATCHED_ARCHIVE
+                || hostVerification.status == VerificationStatus.MATCHED_DIRECTORY;
+    }
+
+    private static String extractGeneratedHostClassName(String className, Class targetClass) {
+        if (className == null) {
+            return null;
+        }
+        int slash = className.indexOf('/');
+        if (slash > 0) {
+            // Genuine JVM VM-anonymous (JDK 8-14) or hidden (JDK 15+) lambda class:
+            // ClassLoader.defineClass rejects '/' in binary names, so spoofed $$Lambda$1 classes never match here.
+            int lambdaIdx = className.indexOf("$$Lambda");
+            if (lambdaIdx > 0 && lambdaIdx < slash) {
+                if (targetClass == null || ClassNameDetector.isHiddenClass(targetClass) || slash > lambdaIdx) {
+                    return className.substring(0, lambdaIdx);
+                }
+            }
+            return null;
+        }
+        int cglibIdx = className.indexOf("$$SpringCGLIB$$");
+        if (cglibIdx > 0) {
+            return className.substring(0, cglibIdx);
+        }
+        int enhancerIdx = className.indexOf("$$EnhancerBy");
+        if (enhancerIdx > 0) {
+            return className.substring(0, enhancerIdx);
+        }
+        return null;
+    }
+
+    private static boolean isTrustedGeneratedFrameworkClass(String className, Class targetClass) {
+        if (className == null || !isRuntimeGeneratedClassName(className, targetClass)) {
             return false;
         }
         return className.startsWith("org.springframework.")
@@ -292,18 +505,23 @@ public class CodeSourceVerifierDetector implements Detector {
                 || tags.contains("transformer");
     }
 
-    private static boolean isRuntimeGeneratedClassName(String className) {
+    private static boolean isRuntimeGeneratedClassName(String className, Class targetClass) {
         if (className == null) {
             return false;
         }
-        return className.indexOf('/') >= 0
-                || className.indexOf("$$Lambda$") >= 0
-                || className.indexOf("$$EnhancerBy") >= 0
+        if (className.indexOf('/') >= 0) {
+            return true;
+        }
+        if (className.indexOf("$$Lambda$") >= 0) {
+            return targetClass != null && ClassNameDetector.isHiddenClass(targetClass);
+        }
+        return className.indexOf("$$EnhancerBy") >= 0
                 || className.indexOf("$$FastClassBy") >= 0
                 || className.indexOf("$$SpringCGLIB$$") >= 0
                 || className.indexOf("$ByteBuddy$") >= 0
                 || className.indexOf("$HibernateProxy$") >= 0
-                || looksLikeJdkProxy(className);
+                || (looksLikeJdkProxy(className)
+                        && (targetClass == null || java.lang.reflect.Proxy.isProxyClass(targetClass)));
     }
 
     private static boolean looksLikeJdkProxy(String className) {
@@ -335,10 +553,12 @@ public class CodeSourceVerifierDetector implements Detector {
 
     private static final class SourceLocation {
         private final File file;
+        private final String nestedArchiveEntry;
         private final String entryPrefix;
 
-        private SourceLocation(File file, String entryPrefix) {
+        private SourceLocation(File file, String nestedArchiveEntry, String entryPrefix) {
             this.file = file;
+            this.nestedArchiveEntry = nestedArchiveEntry;
             this.entryPrefix = entryPrefix;
         }
     }

@@ -203,6 +203,7 @@ public class ProcessUtils {
             }
         } else {
             FOUND_JAVA_HOME = canonicalPath(new File(System.getProperty("java.home")));
+            return FOUND_JAVA_HOME;
         }
 
         String javaHome = System.getProperty("java.home");

@@ -1,7 +1,6 @@
 package com.rynez.javashellradar.agent.common;
 
-import com.rynez.javashellradar.detector.DetectionContext;
-
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.File;
@@ -9,415 +8,373 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URL;
+import java.security.CodeSource;
+import java.security.ProtectionDomain;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 import java.util.jar.JarInputStream;
-import java.util.Arrays;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.IdentityHashMap;
-import java.util.List;
-import org.objectweb.asm.ClassReader;
-import org.objectweb.asm.ClassVisitor;
-import org.objectweb.asm.AnnotationVisitor;
-import org.objectweb.asm.FieldVisitor;
-import org.objectweb.asm.Handle;
-import org.objectweb.asm.Label;
-import org.objectweb.asm.MethodVisitor;
-import org.objectweb.asm.Opcodes;
-import org.objectweb.asm.Type;
+import java.util.jar.Manifest;
 
+/**
+ * Reads the on-disk class file addressed by a class's {@link ProtectionDomain} {@link CodeSource}
+ * without delegating to the target {@link ClassLoader}. Supports plain directories, JAR/WAR/ZIP
+ * archives, Spring Boot 2.x {@code jar:file:...!/BOOT-INF/lib/*.jar!/}, Spring Boot 3.2+/4.x
+ * {@code jar:nested:...}, Multi-Release JARs ({@code META-INF/versions/<ver>/}), and bounded LRU
+ * nested-archive indexing.
+ */
 public class DiskClassBytecodeProvider implements Closeable {
+    public enum DiskEntryPresence {
+        NO_CODE_SOURCE,
+        FOUND,
+        MISSING,
+        UNAVAILABLE
+    }
+
     private static final int MAX_CLASS_BYTES = 20 * 1024 * 1024;
+    private static final int MAX_NESTED_ARCHIVE_BYTES = 64 * 1024 * 1024;
+    private static final int MAX_NESTED_INDEX_BYTES = 16 * 1024 * 1024;
     private static final int MAX_OPEN_ARCHIVES = 64;
-    private final Map<File, JarFile> jarFiles = new LinkedHashMap<File, JarFile>(16, 0.75f, true);
+    private static final int MAX_NESTED_INDEXES = 8;
+
+    private final LinkedHashMap<String, JarFile> archives = new LinkedHashMap<String, JarFile>(16, 0.75f, true);
+    private final LinkedHashMap<String, NestedArchiveIndex> nestedIndexes =
+            new LinkedHashMap<String, NestedArchiveIndex>(8, 0.75f, true);
 
     public Result read(Class<?> clazz) {
         if (clazz == null || clazz.getName() == null || clazz.getName().indexOf('/') >= 0) {
-            return Result.missing();
+            return Result.unavailable("class is null or hidden");
         }
-        String location = DetectionContext.fromClass(clazz).getLocation();
+        String location = location(clazz);
         if (location == null || location.length() == 0) {
-            return Result.missing();
+            return Result.unavailable("CodeSource is unavailable");
         }
         String classEntry = clazz.getName().replace('.', '/') + ".class";
         try {
-            Source source = parse(location);
-            if (source == null || source.file == null || !source.file.exists()) {
-                return Result.missing();
-            }
-            if (source.file.isDirectory()) {
-                File classFile = new File(source.file, classEntry.replace('/', File.separatorChar));
-                if (!classFile.isFile()) {
-                    return Result.missing(source.file, classEntry);
-                }
-                return Result.found(readAll(new FileInputStream(classFile)), classFile, classEntry, false);
-            }
-            String lower = source.file.getName().toLowerCase();
-            if (!lower.endsWith(".jar") && !lower.endsWith(".zip") && !lower.endsWith(".war")) {
-                return Result.missing(source.file, classEntry);
-            }
-            if (source.nestedJarEntry != null && source.nestedJarEntry.length() > 0) {
-                return readNestedJar(source, classEntry);
-            }
-            String entryName = joinEntry(source.entryPrefix, classEntry);
-            JarFile jarFile = jarFile(source.file);
-            JarEntry entry = jarFile.getJarEntry(entryName);
-            if (entry == null) {
-                return Result.missing(source.file, entryName);
-            }
-            return Result.found(readAll(jarFile.getInputStream(entry)), source.file, entryName, true);
-        } catch (Throwable ignored) {
-            return Result.missing();
+            return readLocation(location, classEntry);
+        } catch (Throwable error) {
+            return Result.unavailable(error.getClass().getSimpleName() + ": " + safe(error.getMessage()));
         }
+    }
+
+    public Result readLocation(String location, String classEntry) throws Exception {
+        if (location == null || location.length() == 0 || classEntry == null || classEntry.length() == 0) {
+            return Result.unavailable("location or classEntry is empty");
+        }
+        ParsedLocation parsed = parseLocation(location);
+        if (parsed == null) {
+            return Result.unavailable("unsupported CodeSource location: " + location);
+        }
+        File source = parsed.source;
+        String suffix = parsed.suffix;
+        if (source.isDirectory()) {
+            File classFile = suffix.length() == 0
+                    ? new File(source, classEntry.replace('/', File.separatorChar))
+                    : new File(new File(source, stripBangSuffix(suffix)),
+                    classEntry.replace('/', File.separatorChar));
+            return readFile(classFile, classEntry);
+        }
+        if (!source.isFile() || !isArchive(source.getName())) {
+            return Result.unavailable("CodeSource is not a class directory or archive: " + source);
+        }
+
+        String normalizedSuffix = stripBangSuffix(suffix);
+        if (normalizedSuffix.length() > 0 && isArchive(normalizedSuffix)) {
+            String nestedKey = source.getCanonicalPath() + "!/" + trimSlashes(normalizedSuffix);
+            NestedArchiveIndex cached = nestedIndexes.get(nestedKey);
+            if (cached != null) {
+                return resolveFromNestedIndex(cached, source, trimSlashes(normalizedSuffix), classEntry);
+            }
+            JarFile outer = archive(source);
+            String nestedEntryName = trimSlashes(normalizedSuffix);
+            JarEntry nested = outer.getJarEntry(nestedEntryName);
+            if (nested == null) {
+                return Result.missing(source, nestedEntryName, source + "!/" + nestedEntryName);
+            }
+            byte[] nestedBytes = readLimited(outer.getInputStream(nested), MAX_NESTED_ARCHIVE_BYTES);
+            return readNested(nestedBytes, source, nestedEntryName, nestedKey, classEntry);
+        }
+
+        JarFile outer = archive(source);
+        String prefix = normalizedSuffix.length() == 0 ? "" : trimSlashes(normalizedSuffix) + "/";
+        String[] candidates = prefix.length() == 0
+                ? new String[] { classEntry, "BOOT-INF/classes/" + classEntry, "WEB-INF/classes/" + classEntry }
+                : new String[] { prefix + classEntry };
+        for (int i = 0; i < candidates.length; i++) {
+            JarEntry entry = selectEntry(outer, candidates[i]);
+            if (entry != null && !entry.isDirectory()) {
+                return Result.found(readLimited(outer.getInputStream(entry), MAX_CLASS_BYTES),
+                        source, entry.getName(), true, source + "!/" + entry.getName());
+            }
+        }
+        return Result.missing(source, candidates[0], source + "!/" + candidates[0]);
     }
 
     public static boolean equivalent(byte[] left, byte[] right) {
-        if (left == null || right == null) {
-            return false;
+        return SemanticBytecodeComparator.equivalent(left, right);
+    }
+
+    public static DiskEntryPresence checkDiskEntryPresence(Class<?> type) {
+        if (type == null || type.getName() == null || type.getName().indexOf('/') >= 0) {
+            return DiskEntryPresence.NO_CODE_SOURCE;
         }
-        if (Arrays.equals(left, right)) {
-            return true;
+        String location = location(type);
+        if (location == null || location.length() == 0) {
+            return DiskEntryPresence.NO_CODE_SOURCE;
         }
+        String classEntry = type.getName().replace('.', '/') + ".class";
         try {
-            return semanticFingerprint(left).equals(semanticFingerprint(right));
+            return checkLocationPresence(location, classEntry);
         } catch (Throwable ignored) {
-            return false;
+            return DiskEntryPresence.UNAVAILABLE;
         }
     }
 
-    private static String semanticFingerprint(byte[] bytecode) {
-        final StringBuilder fingerprint = new StringBuilder();
-        final List<String> members = new ArrayList<String>();
-        ClassReader reader = new ClassReader(bytecode);
-        reader.accept(new ClassVisitor(Opcodes.ASM9) {
-            public void visit(int version, int access, String name, String signature, String superName, String[] interfaces) {
-                fingerprint.append("C|").append(version).append('|').append(access).append('|').append(name)
-                        .append('|').append(signature).append('|').append(superName).append('|');
-                appendValues(fingerprint, interfaces);
+    static DiskEntryPresence checkLocationPresence(String location, String classEntry) throws Exception {
+        ParsedLocation parsed = parseLocation(location);
+        if (parsed == null) {
+            return DiskEntryPresence.UNAVAILABLE;
+        }
+        File source = parsed.source;
+        String suffix = parsed.suffix;
+        if (source.isDirectory()) {
+            File classFile = suffix.length() == 0
+                    ? new File(source, classEntry.replace('/', File.separatorChar))
+                    : new File(new File(source, stripBangSuffix(suffix)),
+                    classEntry.replace('/', File.separatorChar));
+            return classFile.isFile() ? DiskEntryPresence.FOUND : DiskEntryPresence.MISSING;
+        }
+        if (!source.isFile() || !isArchive(source.getName())) {
+            return DiskEntryPresence.UNAVAILABLE;
+        }
+        JarFile outer = new JarFile(source);
+        try {
+            String normalizedSuffix = stripBangSuffix(suffix);
+            if (normalizedSuffix.length() > 0 && isArchive(normalizedSuffix)) {
+                JarEntry nested = outer.getJarEntry(trimSlashes(normalizedSuffix));
+                if (nested == null) {
+                    return DiskEntryPresence.MISSING;
+                }
+                return nestedArchiveContainsClass(outer.getInputStream(nested), classEntry)
+                        ? DiskEntryPresence.FOUND : DiskEntryPresence.MISSING;
             }
-
-            public FieldVisitor visitField(int access, String name, String descriptor, String signature, Object value) {
-                final StringBuilder field = new StringBuilder();
-                field.append("F|").append(access).append('|').append(name).append('|').append(descriptor)
-                        .append('|').append(signature).append('|');
-                appendValue(field, value);
-                return new FieldVisitor(Opcodes.ASM9) {
-                    public AnnotationVisitor visitAnnotation(String descriptor, boolean visible) {
-                        return annotationFingerprint(field, "FA|" + descriptor + "|" + visible + '|');
-                    }
-
-                    public void visitEnd() {
-                        members.add(field.toString());
-                    }
-                };
-            }
-
-            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
-                final StringBuilder method = new StringBuilder();
-                method.append("M|").append(access).append('|').append(name).append('|').append(descriptor)
-                        .append('|').append(signature).append('|');
-                appendValues(method, exceptions);
-                return new MethodVisitor(Opcodes.ASM9) {
-                    private final IdentityHashMap<Label, Integer> labels = new IdentityHashMap<Label, Integer>();
-
-                    private int labelId(Label label) {
-                        Integer id = labels.get(label);
-                        if (id == null) {
-                            id = Integer.valueOf(labels.size());
-                            labels.put(label, id);
-                        }
-                        return id.intValue();
-                    }
-
-                    public void visitInsn(int opcode) {
-                        method.append("I|").append(opcode).append(';');
-                    }
-
-                    public AnnotationVisitor visitAnnotationDefault() {
-                        return annotationFingerprint(method, "MAD|");
-                    }
-
-                    public AnnotationVisitor visitAnnotation(String descriptor, boolean visible) {
-                        return annotationFingerprint(method, "MA|" + descriptor + "|" + visible + '|');
-                    }
-
-                    public AnnotationVisitor visitParameterAnnotation(int parameter, String descriptor, boolean visible) {
-                        return annotationFingerprint(method, "MPA|" + parameter + '|' + descriptor + '|' + visible + '|');
-                    }
-
-                    public void visitIntInsn(int opcode, int operand) {
-                        method.append("II|").append(opcode).append('|').append(operand).append(';');
-                    }
-
-                    public void visitVarInsn(int opcode, int var) {
-                        method.append("V|").append(opcode).append('|').append(var).append(';');
-                    }
-
-                    public void visitTypeInsn(int opcode, String type) {
-                        method.append("T|").append(opcode).append('|').append(type).append(';');
-                    }
-
-                    public void visitFieldInsn(int opcode, String owner, String name, String descriptor) {
-                        method.append("FI|").append(opcode).append('|').append(owner).append('|')
-                                .append(name).append('|').append(descriptor).append(';');
-                    }
-
-                    public void visitMethodInsn(int opcode, String owner, String name, String descriptor, boolean isInterface) {
-                        method.append("MI|").append(opcode).append('|').append(owner).append('|')
-                                .append(name).append('|').append(descriptor).append('|').append(isInterface).append(';');
-                    }
-
-                    public void visitInvokeDynamicInsn(String name, String descriptor, Handle bootstrapMethodHandle,
-                                                       Object... bootstrapMethodArguments) {
-                        method.append("D|").append(name).append('|').append(descriptor).append('|');
-                        appendValue(method, bootstrapMethodHandle);
-                        appendValues(method, bootstrapMethodArguments);
-                    }
-
-                    public void visitJumpInsn(int opcode, Label label) {
-                        method.append("J|").append(opcode).append('|').append(labelId(label)).append(';');
-                    }
-
-                    public void visitLabel(Label label) {
-                        method.append("L|").append(labelId(label)).append(';');
-                    }
-
-                    public void visitLdcInsn(Object value) {
-                        method.append("LDC|");
-                        appendValue(method, value);
-                    }
-
-                    public void visitIincInsn(int var, int increment) {
-                        method.append("INC|").append(var).append('|').append(increment).append(';');
-                    }
-
-                    public void visitTableSwitchInsn(int min, int max, Label dflt, Label... labels) {
-                        method.append("TS|").append(min).append('|').append(max).append('|').append(labelId(dflt)).append('|');
-                        for (int i = 0; i < labels.length; i++) {
-                            method.append(labelId(labels[i])).append(',');
-                        }
-                    }
-
-                    public void visitLookupSwitchInsn(Label dflt, int[] keys, Label[] labels) {
-                        method.append("LS|").append(labelId(dflt)).append('|');
-                        for (int i = 0; i < keys.length; i++) {
-                            method.append(keys[i]).append(':').append(labelId(labels[i])).append(',');
-                        }
-                    }
-
-                    public void visitMultiANewArrayInsn(String descriptor, int numDimensions) {
-                        method.append("MA|").append(descriptor).append('|').append(numDimensions).append(';');
-                    }
-
-                    public void visitTryCatchBlock(Label start, Label end, Label handler, String type) {
-                        method.append("TC|").append(labelId(start)).append('|').append(labelId(end)).append('|')
-                                .append(handler == null ? -1 : labelId(handler)).append('|').append(type).append(';');
-                    }
-
-                    public void visitEnd() {
-                        members.add(method.toString());
-                    }
-                };
-            }
-
-            public AnnotationVisitor visitAnnotation(String descriptor, boolean visible) {
-                return annotationFingerprint(fingerprint, "CA|" + descriptor + "|" + visible + '|');
-            }
-
-            public void visitEnd() {
-                Collections.sort(members);
-                for (int i = 0; i < members.size(); i++) {
-                    fingerprint.append(members.get(i));
+            String prefix = normalizedSuffix.length() == 0 ? "" : trimSlashes(normalizedSuffix) + "/";
+            String[] candidates = prefix.length() == 0
+                    ? new String[] { classEntry, "BOOT-INF/classes/" + classEntry, "WEB-INF/classes/" + classEntry }
+                    : new String[] { prefix + classEntry };
+            for (int i = 0; i < candidates.length; i++) {
+                JarEntry entry = selectEntry(outer, candidates[i]);
+                if (entry != null && !entry.isDirectory()) {
+                    return DiskEntryPresence.FOUND;
                 }
             }
-        }, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
-        return fingerprint.toString();
-    }
-
-    private static AnnotationVisitor annotationFingerprint(final StringBuilder output, String prefix) {
-        output.append(prefix);
-        return new AnnotationVisitor(Opcodes.ASM9) {
-            public void visit(String name, Object value) {
-                output.append("AV|").append(name).append('|');
-                appendValue(output, value);
+            return DiskEntryPresence.MISSING;
+        } finally {
+            try {
+                outer.close();
+            } catch (Throwable ignored) {
             }
-
-            public void visitEnum(String name, String descriptor, String value) {
-                output.append("AE|").append(name).append('|').append(descriptor).append('|').append(value).append(';');
-            }
-
-            public AnnotationVisitor visitAnnotation(String name, String descriptor) {
-                return annotationFingerprint(output, "AN|" + name + '|' + descriptor + '|');
-            }
-
-            public AnnotationVisitor visitArray(String name) {
-                return annotationFingerprint(output, "AA|" + name + '|');
-            }
-
-            public void visitEnd() {
-                output.append("AZ;");
-            }
-        };
-    }
-
-    private static void appendValues(StringBuilder output, Object[] values) {
-        if (values == null) {
-            output.append("null;");
-            return;
-        }
-        for (int i = 0; i < values.length; i++) {
-            appendValue(output, values[i]);
         }
     }
 
-    private static void appendValue(StringBuilder output, Object value) {
-        if (value == null) {
-            output.append("null;");
-        } else if (value instanceof Type) {
-            output.append("type:").append(((Type) value).getDescriptor()).append(';');
-        } else if (value instanceof Handle) {
-            Handle handle = (Handle) value;
-            output.append("handle:").append(handle.getTag()).append('|').append(handle.getOwner()).append('|')
-                    .append(handle.getName()).append('|').append(handle.getDesc()).append('|')
-                    .append(handle.isInterface()).append(';');
-        } else {
-            output.append(value.getClass().getName()).append(':').append(String.valueOf(value)).append(';');
-        }
-    }
-
-    private Result readNestedJar(Source source, String classEntry) throws IOException {
-        JarFile outer = jarFile(source.file);
-        JarEntry nested = outer.getJarEntry(source.nestedJarEntry);
-        if (nested == null) {
-            return Result.missing(source.file, source.nestedJarEntry);
-        }
-        JarInputStream input = null;
+    private static boolean nestedArchiveContainsClass(InputStream nestedStream, String classEntry) throws IOException {
+        JarInputStream input = new JarInputStream(nestedStream);
         try {
-            input = new JarInputStream(outer.getInputStream(nested));
-            String wanted = joinEntry(source.entryPrefix, classEntry);
+            boolean multiRelease = isMultiRelease(input.getManifest());
+            int runtimeVersion = runtimeFeatureVersion();
             JarEntry entry;
             while ((entry = input.getNextJarEntry()) != null) {
-                if (wanted.equals(entry.getName())) {
-                    return Result.found(readAll(input), source.file, source.nestedJarEntry + "!/" + wanted, true);
+                if (entry.isDirectory()) {
+                    continue;
                 }
-            }
-            return Result.missing(source.file, source.nestedJarEntry + "!/" + wanted);
-        } finally {
-            if (input != null) {
-                try {
-                    input.close();
-                } catch (IOException ignored) {
+                String name = entry.getName();
+                if (classEntry.equals(name)) {
+                    return true;
                 }
-            }
-        }
-    }
-
-    private JarFile jarFile(File file) throws IOException {
-        File key = file.getCanonicalFile();
-        JarFile value = jarFiles.get(key);
-        if (value == null) {
-            closeEldestArchiveIfNecessary();
-            value = new JarFile(key);
-            jarFiles.put(key, value);
-        }
-        return value;
-    }
-
-    private void closeEldestArchiveIfNecessary() {
-        if (jarFiles.size() < MAX_OPEN_ARCHIVES) {
-            return;
-        }
-        Map.Entry<File, JarFile> eldest = jarFiles.entrySet().iterator().next();
-        try {
-            eldest.getValue().close();
-        } catch (IOException ignored) {
-        }
-        jarFiles.remove(eldest.getKey());
-    }
-
-    private static Source parse(String location) {
-        String raw = location;
-        if (raw.startsWith("jar:")) {
-            raw = raw.substring("jar:".length());
-        }
-        String suffix = "";
-        int bang = raw.indexOf('!');
-        if (bang >= 0) {
-            suffix = raw.substring(bang + 1);
-            raw = raw.substring(0, bang);
-        }
-        try {
-            URL url = new URL(raw);
-            if (!"file".equalsIgnoreCase(url.getProtocol())) {
-                return null;
-            }
-            String normalized = suffix.replace('\\', '/');
-            while (normalized.startsWith("/")) {
-                normalized = normalized.substring(1);
-            }
-            String nestedJar = "";
-            String prefix = "";
-            if (normalized.length() > 0) {
-                String[] parts = normalized.split("!/");
-                for (int i = 0; i < parts.length; i++) {
-                    String part = trimSlashes(parts[i]);
-                    if (part.length() == 0) {
+                if (multiRelease && name.startsWith("META-INF/versions/")) {
+                    int versionSlash = name.indexOf('/', "META-INF/versions/".length());
+                    if (versionSlash < 0) {
                         continue;
                     }
-                    if (nestedJar.length() == 0 && (part.endsWith(".jar") || part.endsWith(".zip"))) {
-                        nestedJar = part;
-                    } else if (nestedJar.length() == 0 || i > 0) {
-                        prefix = joinEntry(prefix, part);
+                    try {
+                        int version = Integer.parseInt(
+                                name.substring("META-INF/versions/".length(), versionSlash));
+                        if (version <= runtimeVersion && classEntry.equals(name.substring(versionSlash + 1))) {
+                            return true;
+                        }
+                    } catch (NumberFormatException ignored) {
                     }
                 }
             }
-            return new Source(new File(url.toURI()), prefix, nestedJar);
-        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            input.close();
+        }
+    }
+
+    private static ParsedLocation parseLocation(String location) throws Exception {
+        String raw = location.startsWith("jar:") ? location.substring(4) : location;
+        if (raw.startsWith("nested:")) {
+            String body = raw.substring("nested:".length());
+            int sep = body.indexOf("/!");
+            int sepLen = 2;
+            if (sep < 0) {
+                sep = body.indexOf('!');
+                sepLen = 1;
+            }
+            String outerPath = sep < 0 ? body : body.substring(0, sep);
+            String suffix = sep < 0 ? "" : body.substring(sep + sepLen);
+            File file = toFileFromPath(outerPath);
+            return file == null ? null : new ParsedLocation(file, suffix);
+        }
+        int bang = raw.indexOf("!/");
+        String base = bang < 0 ? raw : raw.substring(0, bang);
+        String suffix = bang < 0 ? "" : raw.substring(bang + 2);
+        URL baseUrl = new URL(base);
+        if (!"file".equalsIgnoreCase(baseUrl.getProtocol())) {
             return null;
         }
+        return new ParsedLocation(new File(baseUrl.toURI()), suffix);
     }
 
-    private static String trimSlashes(String value) {
-        String result = value == null ? "" : value;
-        while (result.startsWith("/")) {
-            result = result.substring(1);
+    private static File toFileFromPath(String path) {
+        if (path == null || path.length() == 0) {
+            return null;
         }
-        while (result.endsWith("/")) {
-            result = result.substring(0, result.length() - 1);
+        String normalized = path;
+        while (normalized.length() > 1 && normalized.endsWith("/")) {
+            normalized = normalized.substring(0, normalized.length() - 1);
         }
-        return result;
+        try {
+            URL fileUrl = new URL("file:" + normalized);
+            return new File(fileUrl.toURI());
+        } catch (Throwable ignored) {
+            return new File(normalized);
+        }
     }
 
-    private static String joinEntry(String prefix, String entry) {
-        String left = trimSlashes(prefix);
-        String right = trimSlashes(entry);
-        if (left.length() == 0) {
-            return right;
+    private Result readNested(byte[] archiveBytes, File outerFile, String nestedEntryName,
+                              String cacheKey, String classEntry) throws IOException {
+        NestedArchiveIndex cached = nestedIndexes.get(cacheKey);
+        if (cached == null) {
+            cached = indexNested(archiveBytes, outerFile + "!/" + nestedEntryName);
+            nestedIndexes.put(cacheKey, cached);
+            if (nestedIndexes.size() > MAX_NESTED_INDEXES) {
+                nestedIndexes.remove(nestedIndexes.entrySet().iterator().next().getKey());
+            }
         }
-        if (right.length() == 0) {
-            return left;
-        }
-        return left + "/" + right;
+        return resolveFromNestedIndex(cached, outerFile, nestedEntryName, classEntry);
     }
 
-    private static byte[] readAll(InputStream input) throws IOException {
+    private static Result resolveFromNestedIndex(NestedArchiveIndex cached, File outerFile,
+                                                 String nestedEntryName, String classEntry) {
+        if (cached.unavailableReason != null) {
+            return Result.unavailable(cached.unavailableReason);
+        }
+        NestedClassEntry selected = cached.classes.get(classEntry);
+        String detailPrefix = outerFile + "!/" + nestedEntryName;
+        if (selected == null) {
+            return Result.missing(outerFile, nestedEntryName + "!/" + classEntry,
+                    detailPrefix + "!/" + classEntry);
+        }
+        return Result.found(selected.bytecode, outerFile, nestedEntryName + "!/" + selected.actualName,
+                true, detailPrefix + "!/" + selected.actualName);
+    }
+
+    private NestedArchiveIndex indexNested(byte[] archiveBytes, String detail) throws IOException {
+        JarInputStream input = new JarInputStream(new ByteArrayInputStream(archiveBytes));
+        try {
+            boolean multiRelease = isMultiRelease(input.getManifest());
+            int runtimeVersion = runtimeFeatureVersion();
+            int indexedBytes = 0;
+            Map<String, NestedClassEntry> classes = new HashMap<String, NestedClassEntry>();
+            JarEntry entry;
+            while ((entry = input.getNextJarEntry()) != null) {
+                if (entry.isDirectory() || !entry.getName().endsWith(".class")) {
+                    continue;
+                }
+                String logicalName = entry.getName();
+                int version = 0;
+                if (logicalName.startsWith("META-INF/versions/")) {
+                    if (!multiRelease) {
+                        continue;
+                    }
+                    int versionSlash = logicalName.indexOf('/', "META-INF/versions/".length());
+                    if (versionSlash < 0) {
+                        continue;
+                    }
+                    try {
+                        version = Integer.parseInt(logicalName.substring(
+                                "META-INF/versions/".length(), versionSlash));
+                    } catch (NumberFormatException ignored) {
+                        continue;
+                    }
+                    if (version > runtimeVersion) {
+                        continue;
+                    }
+                    logicalName = logicalName.substring(versionSlash + 1);
+                }
+                NestedClassEntry existing = classes.get(logicalName);
+                if (existing != null && existing.version >= version) {
+                    continue;
+                }
+                byte[] bytecode = readCurrentEntryLimited(input, MAX_CLASS_BYTES);
+                indexedBytes += bytecode.length;
+                if (indexedBytes > MAX_NESTED_INDEX_BYTES) {
+                    return NestedArchiveIndex.unavailable("nested archive index exceeds byte limit: " + detail);
+                }
+                classes.put(logicalName, new NestedClassEntry(version, entry.getName(), bytecode));
+            }
+            return NestedArchiveIndex.available(classes);
+        } finally {
+            input.close();
+        }
+    }
+
+    private Result readFile(File file, String classEntry) throws IOException {
+        if (!file.isFile()) {
+            return Result.missing(file, classEntry, file.getAbsolutePath());
+        }
+        return Result.found(readLimited(new FileInputStream(file), MAX_CLASS_BYTES),
+                file, classEntry, false, file.getAbsolutePath());
+    }
+
+    private JarFile archive(File file) throws IOException {
+        String key = file.getCanonicalPath();
+        JarFile existing = archives.get(key);
+        if (existing != null) {
+            return existing;
+        }
+        JarFile opened = new JarFile(file);
+        archives.put(key, opened);
+        if (archives.size() > MAX_OPEN_ARCHIVES) {
+            Map.Entry<String, JarFile> eldest = archives.entrySet().iterator().next();
+            archives.remove(eldest.getKey());
+            try {
+                eldest.getValue().close();
+            } catch (IOException ignored) {
+            }
+        }
+        return opened;
+    }
+
+    private static byte[] readLimited(InputStream input, int maximum) throws IOException {
         try {
             ByteArrayOutputStream output = new ByteArrayOutputStream();
             byte[] buffer = new byte[8192];
             int total = 0;
-            int count;
-            while ((count = input.read(buffer)) >= 0) {
-                if (count == 0) {
+            int read;
+            while ((read = input.read(buffer)) >= 0) {
+                if (read == 0) {
                     continue;
                 }
-                total += count;
-                if (total > MAX_CLASS_BYTES) {
-                    throw new IOException("class entry exceeds size limit");
+                total += read;
+                if (total > maximum) {
+                    throw new IOException("entry exceeds byte limit " + maximum);
                 }
-                output.write(buffer, 0, count);
+                output.write(buffer, 0, read);
             }
             return output.toByteArray();
         } finally {
@@ -428,55 +385,175 @@ public class DiskClassBytecodeProvider implements Closeable {
         }
     }
 
-    public void close() {
-        for (JarFile jarFile : jarFiles.values()) {
-            try {
-                jarFile.close();
-            } catch (IOException ignored) {
+    private static byte[] readCurrentEntryLimited(InputStream input, int maximum) throws IOException {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        int total = 0;
+        int read;
+        while ((read = input.read(buffer)) >= 0) {
+            if (read == 0) {
+                continue;
             }
+            total += read;
+            if (total > maximum) {
+                throw new IOException("entry exceeds byte limit " + maximum);
+            }
+            output.write(buffer, 0, read);
         }
-        jarFiles.clear();
+        return output.toByteArray();
     }
 
-    private static final class Source {
-        private final File file;
-        private final String entryPrefix;
-        private final String nestedJarEntry;
+    private static JarEntry selectEntry(JarFile archive, String baseEntry) throws IOException {
+        JarEntry selected = archive.getJarEntry(baseEntry);
+        if (!isMultiRelease(archive.getManifest())) {
+            return selected;
+        }
+        int runtimeVersion = runtimeFeatureVersion();
+        for (int version = 9; version <= runtimeVersion; version++) {
+            String versionedName = versionedEntryName(baseEntry, version);
+            JarEntry candidate = archive.getJarEntry(versionedName);
+            if (candidate != null && !candidate.isDirectory()) {
+                selected = candidate;
+            }
+        }
+        return selected;
+    }
 
-        private Source(File file, String entryPrefix, String nestedJarEntry) {
-            this.file = file;
-            this.entryPrefix = entryPrefix;
-            this.nestedJarEntry = nestedJarEntry;
+    private static String versionedEntryName(String baseEntry, int version) {
+        String[] classRoots = new String[] { "BOOT-INF/classes/", "WEB-INF/classes/" };
+        for (int i = 0; i < classRoots.length; i++) {
+            if (baseEntry.startsWith(classRoots[i])) {
+                return classRoots[i] + "META-INF/versions/" + version + "/"
+                        + baseEntry.substring(classRoots[i].length());
+            }
+        }
+        return "META-INF/versions/" + version + "/" + baseEntry;
+    }
+
+    private static boolean isMultiRelease(Manifest manifest) {
+        if (manifest == null) {
+            return false;
+        }
+        String value = manifest.getMainAttributes().getValue("Multi-Release");
+        return value != null && "true".equalsIgnoreCase(value.trim());
+    }
+
+    static int runtimeFeatureVersion() {
+        String value = System.getProperty("java.specification.version", "8");
+        try {
+            if (value.startsWith("1.")) {
+                return Integer.parseInt(value.substring(2));
+            }
+            int dot = value.indexOf('.');
+            return Integer.parseInt(dot < 0 ? value : value.substring(0, dot));
+        } catch (Throwable ignored) {
+            return 8;
+        }
+    }
+
+    private static String location(Class<?> type) {
+        try {
+            ProtectionDomain domain = type.getProtectionDomain();
+            CodeSource source = domain == null ? null : domain.getCodeSource();
+            URL value = source == null ? null : source.getLocation();
+            return value == null ? null : value.toString();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String stripBangSuffix(String value) {
+        String result = value == null ? "" : value;
+        int next = result.indexOf("!/");
+        if (next >= 0) {
+            result = result.substring(0, next);
+        }
+        return trimSlashes(result);
+    }
+
+    private static String trimSlashes(String value) {
+        String result = value == null ? "" : value.replace('\\', '/');
+        while (result.startsWith("/")) {
+            result = result.substring(1);
+        }
+        while (result.endsWith("/")) {
+            result = result.substring(0, result.length() - 1);
+        }
+        return result;
+    }
+
+    private static boolean isArchive(String name) {
+        String lower = name == null ? "" : name.toLowerCase();
+        return lower.endsWith(".jar") || lower.endsWith(".zip") || lower.endsWith(".war");
+    }
+
+    private static String safe(String value) {
+        return value == null ? "" : value;
+    }
+
+    public void close() {
+        for (JarFile archive : archives.values()) {
+            try {
+                archive.close();
+            } catch (Throwable ignored) {
+            }
+        }
+        archives.clear();
+        nestedIndexes.clear();
+    }
+
+    private static final class ParsedLocation {
+        private final File source;
+        private final String suffix;
+
+        private ParsedLocation(File source, String suffix) {
+            this.source = source;
+            this.suffix = suffix;
         }
     }
 
     public static final class Result {
+        public enum Status { FOUND, MISSING, UNAVAILABLE }
+
+        private final Status status;
         private final byte[] bytecode;
         private final File sourceFile;
         private final String entryName;
         private final boolean archive;
+        private final String detail;
 
-        private Result(byte[] bytecode, File sourceFile, String entryName, boolean archive) {
+        private Result(Status status, byte[] bytecode, File sourceFile, String entryName,
+                       boolean archive, String detail) {
+            this.status = status;
             this.bytecode = bytecode;
             this.sourceFile = sourceFile;
-            this.entryName = entryName;
+            this.entryName = entryName == null ? "" : entryName;
             this.archive = archive;
+            this.detail = detail == null ? "" : detail;
         }
 
-        private static Result found(byte[] bytecode, File sourceFile, String entryName, boolean archive) {
-            return new Result(bytecode, sourceFile, entryName, archive);
+        static Result found(byte[] bytecode, File sourceFile, String entryName, boolean archive, String detail) {
+            return new Result(Status.FOUND, bytecode, sourceFile, entryName, archive, detail);
         }
 
-        private static Result missing() {
-            return new Result(null, null, "", false);
+        static Result missing(File sourceFile, String entryName, String detail) {
+            return new Result(Status.MISSING, null, sourceFile, entryName, false, detail);
         }
 
-        private static Result missing(File sourceFile, String entryName) {
-            return new Result(null, sourceFile, entryName, false);
+        static Result unavailable(String detail) {
+            return new Result(Status.UNAVAILABLE, null, null, "", false, detail);
         }
 
         public boolean isFound() {
-            return bytecode != null && bytecode.length > 0;
+            return status == Status.FOUND && bytecode != null && bytecode.length > 0;
+        }
+
+        public boolean isMissing() {
+            return status == Status.MISSING;
+        }
+
+        public Status getStatus() {
+            return status;
         }
 
         public byte[] getBytecode() {
@@ -491,8 +568,45 @@ public class DiskClassBytecodeProvider implements Closeable {
             return archive;
         }
 
+        public String getDetail() {
+            return detail;
+        }
+
         public String getDescription() {
+            if (detail.length() > 0) {
+                return detail;
+            }
             return (sourceFile == null ? "" : sourceFile.getAbsolutePath()) + "!/" + entryName;
+        }
+    }
+
+    private static final class NestedArchiveIndex {
+        private final Map<String, NestedClassEntry> classes;
+        private final String unavailableReason;
+
+        private NestedArchiveIndex(Map<String, NestedClassEntry> classes, String unavailableReason) {
+            this.classes = classes;
+            this.unavailableReason = unavailableReason;
+        }
+
+        static NestedArchiveIndex available(Map<String, NestedClassEntry> classes) {
+            return new NestedArchiveIndex(classes, null);
+        }
+
+        static NestedArchiveIndex unavailable(String reason) {
+            return new NestedArchiveIndex(new HashMap<String, NestedClassEntry>(), reason);
+        }
+    }
+
+    private static final class NestedClassEntry {
+        private final int version;
+        private final String actualName;
+        private final byte[] bytecode;
+
+        private NestedClassEntry(int version, String actualName, byte[] bytecode) {
+            this.version = version;
+            this.actualName = actualName;
+            this.bytecode = bytecode;
         }
     }
 }

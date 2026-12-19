@@ -21,9 +21,11 @@ public final class AgentHookTargets {
 
         add(targets, "com.tongweb.web.thor.core.ApplicationFilterChain", "doFilter");
         add(targets, "com.tongweb.catalina.core.ApplicationFilterChain", "doFilter");
+        add(targets, "com.tongweb.container.core.ApplicationFilterChain", "doFilter");
         add(targets, "com.tongweb.server.core.ApplicationFilterChain", "doFilter");
         add(targets, "com.tongweb.web.thor.core.StandardContextValve", "invoke");
         add(targets, "com.tongweb.catalina.core.StandardContextValve", "invoke");
+        add(targets, "com.tongweb.container.core.StandardContextValve", "invoke");
         add(targets, "com.tongweb.server.core.StandardContextValve", "invoke");
 
         add(targets, "org.springframework.web.servlet.FrameworkServlet", "service");
@@ -39,6 +41,11 @@ public final class AgentHookTargets {
 
         add(targets, "com.caucho.server.http.FilterChainFilter", "doFilter");
         add(targets, "com.caucho.server.dispatch.FilterFilterChain", "doFilter");
+
+        add(targets, "com.bes.enterprise.webtier.core.ApplicationFilterChain", "doFilter");
+        add(targets, "com.bes.enterprise.webtier.core.DefaultContextValve", "invoke");
+        add(targets, "com.apusic.web.container.FilterChainImpl", "performFilter");
+        add(targets, "com.ibm.ws.webcontainer.filter.WebAppFilterManager", "doFilter");
         TARGET_METHODS = Collections.unmodifiableMap(targets);
     }
 
@@ -62,6 +69,10 @@ public final class AgentHookTargets {
 
     public static String methodNameFor(Class<?> type) {
         return type == null ? null : TARGET_METHODS.get(type.getName());
+    }
+
+    public static String methodNameForClassName(String className) {
+        return className == null ? null : TARGET_METHODS.get(className.replace('/', '.'));
     }
 
     private static void add(Map<String, String> targets, String className, String methodName) {

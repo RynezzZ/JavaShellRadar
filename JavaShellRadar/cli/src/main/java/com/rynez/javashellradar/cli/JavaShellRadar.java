@@ -6,6 +6,7 @@ import com.sun.tools.attach.VirtualMachine;
 import com.sun.tools.attach.VirtualMachineDescriptor;
 import org.apache.commons.cli.*;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.FileInputStream;
@@ -38,6 +39,8 @@ public class JavaShellRadar {
         String scanMode = "standard";
         String deepConfirmThreshold = "512";
         boolean deepForce = false;
+        boolean noAgentWalk = false;
+        boolean failOnFinding = false;
         boolean incremental = false;
         String attach_jar_path = null;
         String current_jar_path = PathUtils.getCurrentJarPath();
@@ -97,6 +100,8 @@ public class JavaShellRadar {
                 options.addOption(null, "deep", false, "enable deep scan mode");
                 options.addOption(null, "deep-force", false, "continue deep scan without candidate-count confirmation");
                 options.addOption(null, "deep-confirm-threshold", true, "ask before deep scan captures more classes than this value, default 512, 0 disables confirmation");
+                options.addOption(null, "no-agent-walk", false, "skip full-JVM InstrumentationImpl instance walk on very large heaps");
+                options.addOption(null, "fail-on-finding", false, "exit with code 2 if primary findings or tampered agent hosts are detected");
 
                 CommandLineParser parser = new DefaultParser();
                 CommandLine cmdLine = parser.parse(options, args);
@@ -150,6 +155,12 @@ public class JavaShellRadar {
                 }
                 if(cmdLine.hasOption("deep-confirm-threshold")){
                     deepConfirmThreshold = cmdLine.getOptionValue("deep-confirm-threshold");
+                }
+                if(cmdLine.hasOption("no-agent-walk")){
+                    noAgentWalk = true;
+                }
+                if(cmdLine.hasOption("fail-on-finding")){
+                    failOnFinding = true;
                 }
                 if(cmdLine.hasOption("incremental")){
                     incremental = true;
@@ -213,7 +224,7 @@ public class JavaShellRadar {
             long scanTimeoutMs = parseTimeoutMs(scanTimeoutSec, 300L * 1000L);
             opts.add(buildAgentArgs(filterClassName, threshold, bytecodeThreshold, bytecodeBatchSize, classBudgetMs,
                     scanTimeoutMs, payloadSweep, json, incremental, runDirectory.getAbsolutePath(), scanMode,
-                    deepForce, deepConfirmThreshold));
+                    deepForce, deepConfirmThreshold, noAgentWalk));
 
             // real start javashellradar.jar process
             File progressFile = new File(runDirectory, "progress.log");
@@ -246,6 +257,23 @@ public class JavaShellRadar {
             AnsiLog.info("Scan output directory    : {}", runDirectory);
             AnsiLog.info("Markdown result store in : {}", new File(runDirectory, "result.md"));
             AnsiLog.info("Text result store in     : {}", new File(runDirectory, "result.txt"));
+            if(!"false".equalsIgnoreCase(json)){
+                AnsiLog.info("JSON result store in     : {}", new File(runDirectory, "result.json"));
+            }
+            AnsiLog.info("Findings summary         : primary={} (CRITICAL={}, HIGH+={}), diskBackedAppRisk={}, totalReported={}",
+                    Integer.valueOf(outcome.primaryFindingCount), Integer.valueOf(outcome.criticalCount),
+                    Integer.valueOf(outcome.highCount), Integer.valueOf(outcome.applicationRiskCount),
+                    Integer.valueOf(outcome.reportedCount));
+            AnsiLog.info("Agent audit summary      : captureMethod={}, jvmtiReadonly={}, tamperedHosts={}, benignApmHosts={}, suspiciousTransformers={}",
+                    outcome.bytecodeCaptureMethod.length() == 0 ? "unknown" : outcome.bytecodeCaptureMethod,
+                    Boolean.valueOf(outcome.jvmtiBytecodeReady),
+                    Integer.valueOf(outcome.tamperedHostCount),
+                    Integer.valueOf(outcome.benignApmHostCount),
+                    Integer.valueOf(outcome.suspiciousTransformerCount));
+            if(failOnFinding && (outcome.primaryFindingCount > 0 || outcome.tamperedHostCount > 0)){
+                AnsiLog.warn("Primary threat findings or tampered agent hosts detected; exiting with code 2 (--fail-on-finding).");
+                System.exit(2);
+            }
         }
         System.exit(0);
     }
@@ -265,10 +293,10 @@ public class JavaShellRadar {
         }
     }
 
-    private static String buildAgentArgs(String filterClassName, String threshold, String bytecodeThreshold, String bytecodeBatchSize,
+    static String buildAgentArgs(String filterClassName, String threshold, String bytecodeThreshold, String bytecodeBatchSize,
                                          String classBudgetMs, long scanTimeoutMs, String payloadSweep, String json,
                                          boolean incremental, String outputDir, String scanMode, boolean deepForce,
-                                         String deepConfirmThreshold) {
+                                         String deepConfirmThreshold, boolean noAgentWalk) {
         StringBuilder builder = new StringBuilder();
         builder.append(filterClassName == null ? "[unknown]" : filterClassName);
         builder.append("|threshold=").append(threshold == null ? "30" : threshold);
@@ -283,6 +311,7 @@ public class JavaShellRadar {
         builder.append("|scanMode=").append(scanMode == null ? "standard" : scanMode);
         builder.append("|deepForce=").append(deepForce);
         builder.append("|deepConfirmThreshold=").append(deepConfirmThreshold == null ? "512" : deepConfirmThreshold);
+        builder.append("|noAgentWalk=").append(noAgentWalk);
         return builder.toString();
     }
 
@@ -454,8 +483,20 @@ public class JavaShellRadar {
             Properties properties = new Properties();
             input = new FileInputStream(statusFile);
             properties.load(input);
-            return new ScanOutcome(properties.getProperty("state", ""), properties.getProperty("message", ""),
+            ScanOutcome outcome = new ScanOutcome(properties.getProperty("state", ""),
+                    properties.getProperty("message", ""),
                     "true".equalsIgnoreCase(properties.getProperty("partial", "false")));
+            outcome.reportedCount = parseIntProp(properties, "reportedCount");
+            outcome.primaryFindingCount = parseIntProp(properties, "primaryFindingCount");
+            outcome.applicationRiskCount = parseIntProp(properties, "applicationRiskCount");
+            outcome.highCount = parseIntProp(properties, "highCount");
+            outcome.criticalCount = parseIntProp(properties, "criticalCount");
+            outcome.tamperedHostCount = parseIntProp(properties, "tamperedHostCount");
+            outcome.benignApmHostCount = parseIntProp(properties, "benignApmHostCount");
+            outcome.suspiciousTransformerCount = parseIntProp(properties, "suspiciousTransformerCount");
+            outcome.jvmtiBytecodeReady = "true".equalsIgnoreCase(properties.getProperty("jvmtiBytecodeReady", "false"));
+            outcome.bytecodeCaptureMethod = properties.getProperty("bytecodeCaptureMethod", "");
+            return outcome;
         }catch (Throwable ignored){
             return new ScanOutcome("", "", false);
         }finally{
@@ -468,28 +509,22 @@ public class JavaShellRadar {
         }
     }
 
+    private static int parseIntProp(Properties props, String key) {
+        try {
+            return Integer.parseInt(props.getProperty(key, "0"));
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
     private static Thread startProgressMonitor(final File progressFile, final boolean[] running) {
         Thread thread = new Thread(new Runnable() {
             @Override
             public void run() {
                 long position = 0L;
                 while (running[0]) {
-                    RandomAccessFile reader = null;
                     try {
-                        if (progressFile.exists()) {
-                            reader = new RandomAccessFile(progressFile, "r");
-                            if (reader.length() < position) {
-                                position = 0L;
-                            }
-                            reader.seek(position);
-                            String line;
-                            while ((line = reader.readLine()) != null) {
-                                if (line.length() > 0) {
-                                    System.out.println("[SCAN] " + line);
-                                }
-                            }
-                            position = reader.getFilePointer();
-                        }
+                        position = readUtf8ProgressLines(progressFile, position, false);
                         Thread.sleep(500L);
                     } catch (Throwable ignored) {
                         try {
@@ -498,16 +533,9 @@ public class JavaShellRadar {
                             Thread.currentThread().interrupt();
                             return;
                         }
-                    } finally {
-                        if (reader != null) {
-                            try {
-                                reader.close();
-                            } catch (IOException ignored) {
-                            }
-                        }
                     }
                 }
-                printRemainingProgress(progressFile, position);
+                readUtf8ProgressLines(progressFile, position, true);
             }
         }, "javashellradar-progress-monitor");
         thread.setDaemon(true);
@@ -515,24 +543,56 @@ public class JavaShellRadar {
         return thread;
     }
 
-    private static void printRemainingProgress(File progressFile, long position) {
+    static long readUtf8ProgressLines(File progressFile, long position, boolean flushTrailing) {
+        if (progressFile == null || !progressFile.isFile()) {
+            return position;
+        }
         RandomAccessFile reader = null;
         try {
-            if (!progressFile.exists()) {
-                return;
-            }
             reader = new RandomAccessFile(progressFile, "r");
-            if (reader.length() < position) {
+            long length = reader.length();
+            if (length < position) {
                 position = 0L;
             }
+            if (length == position) {
+                return position;
+            }
             reader.seek(position);
-            String line;
-            while ((line = reader.readLine()) != null) {
+            ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+            byte[] chunk = new byte[4096];
+            int n;
+            while ((n = reader.read(chunk)) >= 0) {
+                buffer.write(chunk, 0, n);
+            }
+            byte[] raw = buffer.toByteArray();
+            int consumed = raw.length;
+            if (!flushTrailing) {
+                int lastNewline = -1;
+                for (int i = raw.length - 1; i >= 0; i--) {
+                    if (raw[i] == '\n') {
+                        lastNewline = i;
+                        break;
+                    }
+                }
+                if (lastNewline < 0) {
+                    return position;
+                }
+                consumed = lastNewline + 1;
+            }
+            String text = new String(raw, 0, consumed, "UTF-8");
+            String[] lines = text.split("\n");
+            for (int i = 0; i < lines.length; i++) {
+                String line = lines[i];
+                if (line.endsWith("\r")) {
+                    line = line.substring(0, line.length() - 1);
+                }
                 if (line.length() > 0) {
-                    System.out.println("[SCAN] " + line);
+                    System.out.println("[SCAN] " + escapeTerminalText(line));
                 }
             }
+            return position + consumed;
         } catch (Throwable ignored) {
+            return position;
         } finally {
             if (reader != null) {
                 try {
@@ -541,6 +601,36 @@ public class JavaShellRadar {
                 }
             }
         }
+    }
+
+    static String escapeTerminalText(String value) {
+        if (value == null) {
+            return "";
+        }
+        char[] hex = "0123456789abcdef".toCharArray();
+        StringBuilder result = new StringBuilder(value.length() + 16);
+        for (int i = 0; i < value.length(); i++) {
+            char current = value.charAt(i);
+            if (current == '\b') { result.append("\\b"); }
+            else if (current == '\f') { result.append("\\f"); }
+            else if (current == '\n') { result.append("\\n"); }
+            else if (current == '\r') { result.append("\\r"); }
+            else if (current == '\t') { result.append("\\t"); }
+            else {
+                int type = Character.getType(current);
+                if (type == Character.CONTROL || type == Character.FORMAT
+                        || type == Character.LINE_SEPARATOR || type == Character.PARAGRAPH_SEPARATOR) {
+                    result.append("\\u")
+                            .append(hex[(current >>> 12) & 0x0f])
+                            .append(hex[(current >>> 8) & 0x0f])
+                            .append(hex[(current >>> 4) & 0x0f])
+                            .append(hex[current & 0x0f]);
+                } else {
+                    result.append(current);
+                }
+            }
+        }
+        return result.toString();
     }
 
     private static void resetFile(File file) {
@@ -566,6 +656,16 @@ public class JavaShellRadar {
         private final String state;
         private final String message;
         private final boolean partial;
+        private int reportedCount;
+        private int primaryFindingCount;
+        private int applicationRiskCount;
+        private int highCount;
+        private int criticalCount;
+        private int tamperedHostCount;
+        private int benignApmHostCount;
+        private int suspiciousTransformerCount;
+        private boolean jvmtiBytecodeReady;
+        private String bytecodeCaptureMethod = "";
 
         private ScanOutcome(String state, String message, boolean partial) {
             this.state = state == null ? "" : state;

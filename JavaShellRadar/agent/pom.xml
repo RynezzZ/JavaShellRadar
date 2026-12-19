@@ -5,7 +5,7 @@
     <parent>
         <artifactId>javashellradar</artifactId>
         <groupId>com.rynez</groupId>
-        <version>0.1.5</version>
+        <version>0.2.0</version>
     </parent>
     <modelVersion>4.0.0</modelVersion>
 
@@ -18,6 +18,8 @@
                 <configuration>
                     <source>6</source>
                     <target>6</target>
+                    <testSource>8</testSource>
+                    <testTarget>8</testTarget>
                 </configuration>
             </plugin>
 
@@ -44,7 +46,7 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-shade-plugin</artifactId>
-                <version>3.5.3</version>
+                <version>3.6.1</version>
                 <configuration>
                     <outputFile>${basedir}/target/agent.jar</outputFile>
                     <createDependencyReducedPom>false</createDependencyReducedPom>
@@ -77,10 +79,22 @@
         </dependency>
 
         <dependency>
+            <groupId>org.ow2.asm</groupId>
+            <artifactId>asm-tree</artifactId>
+            <version>9.7.1</version>
+        </dependency>
+
+        <dependency>
             <groupId>org.benf</groupId>
             <artifactId>cfr</artifactId>
             <version>0.150</version>
         </dependency>
 
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <version>5.10.0</version>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 </project>

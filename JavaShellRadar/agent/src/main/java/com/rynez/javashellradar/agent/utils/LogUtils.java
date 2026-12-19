@@ -65,8 +65,9 @@ public class LogUtils {
     public static void progress(String content){
         Timestamp createTime = new Timestamp(System.currentTimeMillis());
         String eventTime = new SimpleDateFormat("HH:mm:ss").format(createTime);
-        PathUtils.appendTextToFile(getProgressFile(), "[" + eventTime + "] " + content);
-        logit(content);
+        String safe = TerminalTextEscaper.escape(content);
+        PathUtils.appendTextToFile(getProgressFile(), "[" + eventTime + "] " + safe);
+        logit(safe);
     }
 
 }

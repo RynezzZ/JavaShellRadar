@@ -17,7 +17,11 @@ public class SuperClassDetector implements Detector {
             "io.netty.channel.ChannelOutboundHandlerAdapter",
             "io.netty.channel.ChannelDuplexHandler",
             "io.netty.channel.SimpleChannelInboundHandler",
+            "org.eclipse.jetty.server.Handler$Abstract",
+            "org.eclipse.jetty.server.Handler$Wrapper",
             "com.opensymphony.xwork2.ActionSupport",
+            "org.apache.struts2.ActionSupport",
+            "io.undertow.websockets.core.AbstractReceiveListener",
             "com.sun.org.apache.xalan.internal.xsltc.runtime.AbstractTranslet"
     };
 

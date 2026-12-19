@@ -3,6 +3,7 @@ package com.rynez.javashellradar.agent.common;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.util.Map;
 import java.util.Properties;
 
 public final class ScanStatusWriter {
@@ -13,6 +14,11 @@ public final class ScanStatusWriter {
 
     public static void write(File outputDirectory, String state, long startedAt, long finishedAt,
                              boolean partial, String message) {
+        write(outputDirectory, state, startedAt, finishedAt, partial, message, null);
+    }
+
+    public static void write(File outputDirectory, String state, long startedAt, long finishedAt,
+                             boolean partial, String message, Map<String, String> extraProperties) {
         if (outputDirectory == null) {
             return;
         }
@@ -27,6 +33,13 @@ public final class ScanStatusWriter {
         properties.setProperty("finishedAt", String.valueOf(finishedAt));
         properties.setProperty("partial", String.valueOf(partial));
         properties.setProperty("message", safe(message));
+        if (extraProperties != null) {
+            for (Map.Entry<String, String> entry : extraProperties.entrySet()) {
+                if (entry.getKey() != null) {
+                    properties.setProperty(entry.getKey(), safe(entry.getValue()));
+                }
+            }
+        }
 
         if (!store(temporary, properties)) {
             store(target, properties);

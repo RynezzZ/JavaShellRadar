@@ -18,6 +18,7 @@ public class DetectionContext {
     private boolean suppressTrustedCodeSourceDiscount;
     private boolean codeSourceBytecodeCompared;
     private boolean codeSourceBytecodeMatch;
+    private Boolean modifiableClass;
 
     public static DetectionContext fromClass(Class targetClass) {
         DetectionContext context = new DetectionContext();
@@ -132,5 +133,13 @@ public class DetectionContext {
 
     public void setCodeSourceBytecodeMatch(boolean codeSourceBytecodeMatch) {
         this.codeSourceBytecodeMatch = codeSourceBytecodeMatch;
+    }
+
+    public Boolean getModifiableClass() {
+        return modifiableClass;
+    }
+
+    public void setModifiableClass(Boolean modifiableClass) {
+        this.modifiableClass = modifiableClass;
     }
 }

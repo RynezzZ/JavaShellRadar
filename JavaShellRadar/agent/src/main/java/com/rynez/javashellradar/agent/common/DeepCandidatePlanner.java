@@ -110,7 +110,13 @@ public final class DeepCandidatePlanner {
                     || normalized.indexOf("channelhandler") >= 0
                     || normalized.indexOf("pipelineconfigurer") >= 0
                     || normalized.indexOf("customizer") >= 0
-                    || normalized.indexOf("upgradeprotocol") >= 0) {
+                    || normalized.indexOf("upgradeprotocol") >= 0
+                    || normalized.indexOf("handlerfunction") >= 0
+                    || normalized.indexOf("handlerfilterfunction") >= 0
+                    || normalized.indexOf("webexceptionhandler") >= 0
+                    || normalized.indexOf("action") >= 0
+                    || "handler".equals(normalized)
+                    || "httphandler".equals(normalized)) {
                 return true;
             }
         }
@@ -141,11 +147,20 @@ public final class DeepCandidatePlanner {
                 || "org.apache.catalina.loader.WebappClassLoaderBase".equals(name)
                 || "org.apache.catalina.loader.ParallelWebappClassLoader".equals(name)
                 || "org.eclipse.jetty.webapp.WebAppClassLoader".equals(name)
+                || "org.eclipse.jetty.ee8.webapp.WebAppClassLoader".equals(name)
+                || "org.eclipse.jetty.ee9.webapp.WebAppClassLoader".equals(name)
+                || "org.eclipse.jetty.ee10.webapp.WebAppClassLoader".equals(name)
+                || "org.eclipse.jetty.ee11.webapp.WebAppClassLoader".equals(name)
                 || "weblogic.utils.classloaders.GenericClassLoader".equals(name)
                 || "weblogic.utils.classloaders.ChangeAwareClassLoader".equals(name)
                 || "org.jboss.modules.ModuleClassLoader".equals(name)
                 || "org.jboss.as.server.deployment.module.VFSResourceLoader".equals(name)
-                || name.startsWith("com.tongweb.") && name.endsWith("ClassLoader");
+                || (name.startsWith("com.tongweb.") && name.endsWith("ClassLoader"))
+                || (name.startsWith("com.bes.") && name.endsWith("ClassLoader"))
+                || (name.startsWith("org.glassfish.") && name.endsWith("ClassLoader"))
+                || (name.startsWith("com.caucho.") && name.endsWith("ClassLoader"))
+                || (name.startsWith("com.apusic.") && name.endsWith("ClassLoader"))
+                || (name.startsWith("com.ibm.ws.") && name.endsWith("ClassLoader"));
     }
 
     private static boolean hasDeepRisk(DetectionResult result) {
@@ -164,10 +179,14 @@ public final class DeepCandidatePlanner {
                 || tags.contains("tongweb.api")
                 || tags.contains("weblogic.api")
                 || tags.contains("tunnel")
+                || tags.contains("behavior.tunnel")
+                || tags.contains("obfuscation")
+                || tags.contains("obfuscation.indy")
                 || tags.contains("deserialize")
                 || tags.contains("unsafe")
                 || tags.contains("script")
-                || tags.contains("load");
+                || tags.contains("load")
+                || tags.contains("source");
     }
 
     private static long jvmStartTime() {

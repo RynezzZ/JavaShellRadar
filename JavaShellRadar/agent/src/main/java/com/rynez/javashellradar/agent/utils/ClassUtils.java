@@ -29,13 +29,14 @@ public class ClassUtils {
         for (Class<?> cls : classes) {
             try{
                 ClassLoader loader = cls.getClassLoader();
-                String loaderName = loader == null ? "bootstrap" : loader.getClass().getName();
-                String loaderHash = loader == null ? "bootstrap" : Integer.toHexString(loader.hashCode());
-                PathUtils.appendTextToFile(fp, cls.getName() + " | " + Integer.toHexString(cls.hashCode()) + " | " + loaderName + " | " + loaderHash);
+                String loaderName = loader == null ? "bootstrap" : TerminalTextEscaper.escape(loader.getClass().getName());
+                String loaderHash = loader == null ? "bootstrap" : Integer.toHexString(System.identityHashCode(loader));
+                PathUtils.appendTextToFile(fp, TerminalTextEscaper.escape(cls.getName()) + " | "
+                        + Integer.toHexString(System.identityHashCode(cls)) + " | " + loaderName + " | " + loaderHash);
             }catch (Throwable t){
                 try{
-                    String className = cls == null ? "null" : cls.getName();
-                    String classHash = cls == null ? "null" : Integer.toHexString(cls.hashCode());
+                    String className = cls == null ? "null" : TerminalTextEscaper.escape(cls.getName());
+                    String classHash = cls == null ? "null" : Integer.toHexString(System.identityHashCode(cls));
                     PathUtils.appendTextToFile(fp, className + " | " + classHash + " | null | null");
                 }catch (Throwable t1){
                     LogUtils.logit("store loaded class name failed, error: " + t1.getClass().getName());

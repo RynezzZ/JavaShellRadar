@@ -1,6 +1,7 @@
 package com.rynez.javashellradar.agent.common;
 
 import com.rynez.javashellradar.detector.DetectionResult;
+import com.rynez.javashellradar.detector.Evidence;
 
 import java.util.List;
 import java.util.Set;
@@ -33,6 +34,25 @@ public final class FindingClassification {
                                                   WebShellProfile profile) {
         int behaviorScore = result == null ? 0 : result.getScore();
         Set<String> tags = result == null ? null : result.getTags();
+
+        // Mode D: on-disk archive class itself is poisoned with an agent hook or inline risky sink.
+        // Never demote to disk-backed-risk or cap memoryScore even when live matches poisoned disk.
+        if (hasRule(result, "agent-hook-disk-tampered")) {
+            return new FindingClassification("disk-poisoned-agent-hook", "high", "high", behaviorScore, true);
+        }
+
+        // High-priority memory / runtime tampering & evasion threats always stay in primary findings.
+        if (has(tags, "agent.hook")
+                || hasRule(result, "jvmti-live-method-tampered")
+                || hasRule(result, "short-circuit-request-hook")
+                || hasRule(result, "agent-hook-inline-sink")
+                || hasRule(result, "obfuscation.custom-indy")
+                || hasRule(result, "spoofed-lambda-class-name")
+                || hasRule(result, "spoofed-proxy-class-name")
+                || has(tags, "class-name.spoof")) {
+            return new FindingClassification("memory-threat", "high", "high", behaviorScore, true);
+        }
+
         boolean noCodeSource = result == null || result.getLocation() == null || result.getLocation().length() == 0
                 || hasRuntimeWithoutCodeSource(runtimeComponents);
         boolean modified = has(tags, "codesource.modified") || has(tags, "codesource.missing");
@@ -104,7 +124,14 @@ public final class FindingClassification {
                     || type.indexOf("listener") >= 0 || type.indexOf("valve") >= 0
                     || type.indexOf("interceptor") >= 0 || type.indexOf("websocket") >= 0
                     || type.indexOf("web-socket") >= 0 || type.indexOf("channelhandler") >= 0
-                    || type.indexOf("webfilter") >= 0 || type.indexOf("httphandler") >= 0) {
+                    || type.indexOf("pipelineconfigurer") >= 0
+                    || type.indexOf("webfilter") >= 0 || type.indexOf("httphandler") >= 0
+                    || type.indexOf("customizer") >= 0 || type.indexOf("upgradeprotocol") >= 0
+                    || type.indexOf("action") >= 0
+                    || type.indexOf("handlerfunction") >= 0
+                    || type.indexOf("handlerfilterfunction") >= 0
+                    || type.indexOf("webexceptionhandler") >= 0
+                    || "handler".equals(type)) {
                 return true;
             }
         }
@@ -128,6 +155,7 @@ public final class FindingClassification {
     private static boolean hasStrongBehavior(Set<String> tags) {
         return has(tags, "command") || has(tags, "defineClass") || has(tags, "payload")
                 || has(tags, "tunnel") || has(tags, "behavior.tunnel") || has(tags, "script")
+                || has(tags, "obfuscation") || has(tags, "obfuscation.indy")
                 || has(tags, "tomcat.api") || has(tags, "tongweb.api") || has(tags, "weblogic.api")
                 || has(tags, "deserialize") || has(tags, "agent.hook") || has(tags, "agent.injector");
     }
@@ -139,6 +167,20 @@ public final class FindingClassification {
 
     private static boolean has(Set<String> tags, String tag) {
         return tags != null && tag != null && tags.contains(tag);
+    }
+
+    private static boolean hasRule(DetectionResult result, String ruleName) {
+        if (result == null || ruleName == null) {
+            return false;
+        }
+        List<Evidence> list = result.getEvidenceList();
+        for (int i = 0; i < list.size(); i++) {
+            Evidence ev = list.get(i);
+            if (ev != null && ruleName.equals(ev.getRuleName())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public String getCategory() { return category; }

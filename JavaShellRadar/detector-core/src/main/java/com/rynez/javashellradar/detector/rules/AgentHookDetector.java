@@ -24,19 +24,26 @@ public class AgentHookDetector implements Detector {
     }
 
     public void detect(final DetectionContext context, final DetectionResult result) {
-        if (context == null || result == null || context.getTargetClass() == null
-                || context.getBytecode() == null || context.getBytecode().length == 0
-                || !AgentHookTargets.isProtectedTarget(context.getTargetClass())) {
+        if (context == null || result == null
+                || context.getBytecode() == null || context.getBytecode().length == 0) {
             return;
         }
         try {
             final List<HookSignal> signals = new ArrayList<HookSignal>();
             ClassReader reader = new ClassReader(context.getBytecode());
+            final String bytecodeClassName = reader.getClassName().replace('/', '.');
+            if (context.getTargetClass() != null) {
+                if (!AgentHookTargets.isProtectedTarget(context.getTargetClass())) {
+                    return;
+                }
+            } else if (!AgentHookTargets.isProtectedClassName(bytecodeClassName)) {
+                return;
+            }
             reader.accept(new ClassVisitor(Opcodes.ASM9) {
                 public MethodVisitor visitMethod(int access, final String name, String descriptor,
                                                  String signature, String[] exceptions) {
                     MethodVisitor delegate = super.visitMethod(access, name, descriptor, signature, exceptions);
-                    if (!AgentHookTargets.isProtectedMethod(context.getClassName(), name)) {
+                    if (!AgentHookTargets.isProtectedMethod(bytecodeClassName, name)) {
                         return delegate;
                     }
                     return new HookMethodVisitor(delegate, name, signals);
@@ -46,7 +53,7 @@ public class AgentHookDetector implements Detector {
             for (int i = 0; i < signals.size(); i++) {
                 HookSignal signal = signals.get(i);
                 result.addEvidence(new Evidence(getName(), "short-circuit-request-hook",
-                        "Protected request hook " + context.getClassName() + "." + signal.methodName
+                        "Protected request hook " + bytecodeClassName + "." + signal.methodName
                                 + " creates helper " + signal.helperClassName
                                 + " and short-circuits through Object.equals(Object[]) with swallowed Throwable",
                         RiskScore.HIGH, "agent.hook"));
@@ -55,6 +62,36 @@ public class AgentHookDetector implements Detector {
         } catch (Throwable ignored) {
             // A malformed or concurrently redefined class must not stop the scan.
         }
+    }
+
+    /** Extracts external helper class names referenced by detected agent-hook evidence. */
+    public static List<String> extractHelperClassNames(DetectionResult result) {
+        List<String> helpers = new ArrayList<String>();
+        if (result == null) {
+            return helpers;
+        }
+        String marker = " creates helper ";
+        String endMarker = " and short-circuits";
+        List<Evidence> list = result.getEvidenceList();
+        for (int i = 0; i < list.size(); i++) {
+            Evidence ev = list.get(i);
+            if (!"agent-hook".equals(ev.getDetectorName()) || ev.getDescription() == null) {
+                continue;
+            }
+            String desc = ev.getDescription();
+            int start = desc.indexOf(marker);
+            if (start < 0) {
+                continue;
+            }
+            int end = desc.indexOf(endMarker, start + marker.length());
+            if (end > start + marker.length()) {
+                String helper = desc.substring(start + marker.length(), end).trim();
+                if (helper.length() > 0 && !helpers.contains(helper)) {
+                    helpers.add(helper);
+                }
+            }
+        }
+        return helpers;
     }
 
     private static final class HookMethodVisitor extends MethodVisitor {
@@ -90,12 +127,14 @@ public class AgentHookDetector implements Detector {
 
         public void visitMethodInsn(int opcode, String owner, String name, String descriptor, boolean isInterface) {
             tick();
+            String ownerDot = owner == null ? null : owner.replace('/', '.');
             if (stage == 1 && opcode == Opcodes.INVOKESPECIAL && "<init>".equals(name)
-                    && helperClassName != null && helperClassName.equals(owner == null ? null : owner.replace('/', '.'))
+                    && helperClassName != null && helperClassName.equals(ownerDot)
                     && withinPrologue()) {
                 stage = 2;
             } else if (stage == 2 && opcode == Opcodes.INVOKEVIRTUAL
-                    && "java/lang/Object".equals(owner) && "equals".equals(name)
+                    && ("java/lang/Object".equals(owner) || (helperClassName != null && helperClassName.equals(ownerDot)))
+                    && "equals".equals(name)
                     && "(Ljava/lang/Object;)Z".equals(descriptor) && withinPrologue()) {
                 stage = 3;
             }
@@ -113,7 +152,7 @@ public class AgentHookDetector implements Detector {
 
         public void visitInsn(int opcode) {
             tick();
-            if (stage == 4 && opcode == Opcodes.RETURN && catchesThrowable
+            if (stage == 4 && (opcode == Opcodes.RETURN || opcode == Opcodes.IRETURN) && catchesThrowable
                     && instructionCount - conditionalInstruction <= 8) {
                 stage = 5;
             }

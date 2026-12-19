@@ -26,44 +26,21 @@ public class BehaviorCombinationDetector implements Detector {
                     "No-CodeSource WebFlux entry combines request/response access, reactive sink flow, and Reactor Netty TcpClient forwarding",
                     RiskScore.HIGH, "behavior.tunnel"));
         }
-        if (isClassicServletProxyTunnel(context)) {
-            result.addEvidence(new Evidence(getName(), "servlet-binary-proxy-tunnel",
-                    "No-CodeSource servlet entry combines SUO5-like binary frame protocol and socket/HTTP forwarding",
-                    RiskScore.HIGH, "behavior.tunnel"));
-        }
-    }
-
-    private static boolean isWebFluxReactorTcpTunnel(DetectionContext context, DetectionResult result) {
-        String location = context.getLocation();
-        return (location == null || location.length() == 0)
-                && isWebFluxEntry(context.getTargetClass())
-                && hasRule(result, "source.webflux.http")
-                && hasRule(result, "method.reactor.tcp")
-                && hasRule(result, "method.reactive.sink");
-    }
-
-    private static boolean isWebFluxEntry(Class clazz) {
-        return assignable(clazz, "org.springframework.web.server.WebFilter")
-                || assignable(clazz, "org.springframework.web.server.WebHandler");
-    }
-
-    private static boolean isClassicServletProxyTunnel(DetectionContext context) {
-        String location = context.getLocation();
-        if (location != null && location.length() > 0) {
-            return false;
-        }
-        if (!isServletEntry(context.getTargetClass())) {
-            return false;
+        if (!isMemoryOnlyOrMismatched(context)) {
+            return;
         }
         byte[] bytecode = context.getBytecode();
         if (bytecode == null || bytecode.length == 0) {
-            return false;
+            return;
         }
         try {
-            final ClassicProxySignals signals = new ClassicProxySignals();
+            final BehavioralSignals signals = new BehavioralSignals();
             ClassReader reader = new ClassReader(bytecode);
             reader.accept(new ClassVisitor(Opcodes.ASM9) {
                 public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                    if ("equals".equals(name) && "(Ljava/lang/Object;)Z".equals(descriptor)) {
+                        signals.overridesEquals = true;
+                    }
                     return new MethodVisitor(Opcodes.ASM9) {
                         public void visitLdcInsn(Object value) {
                             if (value instanceof String) {
@@ -78,13 +55,110 @@ public class BehaviorCombinationDetector implements Detector {
                     };
                 }
             }, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
-            return signals.matches();
+
+            boolean webEntry = isWebEntry(context) || signals.overridesEquals || signals.webStreamIo;
+            if (webEntry && signals.matchesSuo5Tunnel()) {
+                result.addEvidence(new Evidence(getName(), "servlet-binary-proxy-tunnel",
+                        "No-CodeSource web entry combines SUO5-like binary frame protocol and socket/HTTP forwarding",
+                        RiskScore.HIGH, "behavior.tunnel"));
+            } else if (signals.matchesHttpSocketProxyTunnel(isWebEntry(context))) {
+                result.addEvidence(new Evidence(getName(), "http-socket-proxy-tunnel",
+                        "No-CodeSource class combines HTTP request/response streaming with raw Socket/SocketChannel tunneling",
+                        RiskScore.HIGH, "behavior.tunnel"));
+            }
+
+            if (signals.matchesReflectiveForkAndExec()) {
+                result.addEvidence(new Evidence(getName(), "reflection-fork-and-exec",
+                        "No-CodeSource class references JDK ProcessImpl/UNIXProcess forkAndExec for reflective command execution",
+                        RiskScore.HIGH, "command"));
+            }
+            if (signals.matchesReflectiveUnsafeBypass()) {
+                result.addEvidence(new Evidence(getName(), "reflection-unsafe-access",
+                        "No-CodeSource class reflectively accesses Unsafe internals (theUnsafe + low-level memory/module mutation)",
+                        RiskScore.MEDIUM, "unsafe"));
+            }
         } catch (Throwable ignored) {
-            return false;
         }
     }
 
-    private static boolean isServletEntry(Class clazz) {
+    private static boolean isMemoryOnlyOrMismatched(DetectionContext context) {
+        String location = context.getLocation();
+        if (location == null || location.length() == 0) {
+            return true;
+        }
+        return context.isCodeSourceBytecodeCompared() && !context.isCodeSourceBytecodeMatch();
+    }
+
+    private static boolean isWebFluxReactorTcpTunnel(DetectionContext context, DetectionResult result) {
+        String location = context.getLocation();
+        return (location == null || location.length() == 0)
+                && isWebFluxEntry(context)
+                && hasRule(result, "source.webflux.http")
+                && hasRule(result, "method.reactor.tcp")
+                && hasRule(result, "method.reactive.sink");
+    }
+
+    private static boolean isWebFluxEntry(DetectionContext context) {
+        if (context == null) {
+            return false;
+        }
+        if (isWebFluxEntry(context.getTargetClass())) {
+            return true;
+        }
+        byte[] bytecode = context.getBytecode();
+        if (bytecode == null || bytecode.length == 0) {
+            return false;
+        }
+        try {
+            String[] interfaces = new ClassReader(bytecode).getInterfaces();
+            for (int i = 0; i < interfaces.length; i++) {
+                String name = interfaces[i].replace('/', '.');
+                if ("org.springframework.web.server.WebFilter".equals(name)
+                        || "org.springframework.web.server.WebHandler".equals(name)) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+            return false;
+        }
+        return false;
+    }
+
+    private static boolean isWebFluxEntry(Class clazz) {
+        return assignable(clazz, "org.springframework.web.server.WebFilter")
+                || assignable(clazz, "org.springframework.web.server.WebHandler");
+    }
+
+    private static boolean isWebEntry(DetectionContext context) {
+        if (context == null) {
+            return false;
+        }
+        Class clazz = context.getTargetClass();
+        if (clazz != null && isWebEntryClass(clazz)) {
+            return true;
+        }
+        byte[] bytecode = context.getBytecode();
+        if (bytecode == null || bytecode.length == 0) {
+            return false;
+        }
+        try {
+            ClassReader reader = new ClassReader(bytecode);
+            String superName = reader.getSuperName();
+            if (superName != null && isWebEntryTypeName(superName.replace('/', '.'))) {
+                return true;
+            }
+            String[] interfaces = reader.getInterfaces();
+            for (int i = 0; i < interfaces.length; i++) {
+                if (isWebEntryTypeName(interfaces[i].replace('/', '.'))) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static boolean isWebEntryClass(Class clazz) {
         return assignable(clazz, "javax.servlet.Filter")
                 || assignable(clazz, "jakarta.servlet.Filter")
                 || assignable(clazz, "javax.servlet.Servlet")
@@ -92,7 +166,38 @@ public class BehaviorCombinationDetector implements Detector {
                 || assignable(clazz, "javax.servlet.ServletRequestListener")
                 || assignable(clazz, "jakarta.servlet.ServletRequestListener")
                 || assignable(clazz, "javax.servlet.ServletContextListener")
-                || assignable(clazz, "jakarta.servlet.ServletContextListener");
+                || assignable(clazz, "jakarta.servlet.ServletContextListener")
+                || assignable(clazz, "org.apache.catalina.Valve")
+                || assignable(clazz, "com.tongweb.catalina.Valve")
+                || assignable(clazz, "com.tongweb.container.Valve")
+                || assignable(clazz, "com.tongweb.server.Valve")
+                || assignable(clazz, "com.tongweb.web.thor.Valve")
+                || assignable(clazz, "org.eclipse.jetty.server.Handler")
+                || assignable(clazz, "io.undertow.server.HttpHandler")
+                || assignable(clazz, "org.springframework.web.servlet.HandlerInterceptor")
+                || assignable(clazz, "org.springframework.web.servlet.mvc.Controller")
+                || assignable(clazz, "org.springframework.web.server.WebFilter")
+                || assignable(clazz, "org.springframework.web.server.WebHandler");
+    }
+
+    private static boolean isWebEntryTypeName(String name) {
+        return "javax.servlet.Filter".equals(name)
+                || "jakarta.servlet.Filter".equals(name)
+                || "javax.servlet.Servlet".equals(name)
+                || "jakarta.servlet.Servlet".equals(name)
+                || "javax.servlet.http.HttpServlet".equals(name)
+                || "jakarta.servlet.http.HttpServlet".equals(name)
+                || "javax.servlet.ServletRequestListener".equals(name)
+                || "jakarta.servlet.ServletRequestListener".equals(name)
+                || "org.apache.catalina.Valve".equals(name)
+                || "org.apache.catalina.valves.ValveBase".equals(name)
+                || "org.eclipse.jetty.server.Handler".equals(name)
+                || "org.eclipse.jetty.server.handler.AbstractHandler".equals(name)
+                || "org.eclipse.jetty.server.Handler$Abstract".equals(name)
+                || "io.undertow.server.HttpHandler".equals(name)
+                || "org.springframework.web.servlet.HandlerInterceptor".equals(name)
+                || "org.springframework.web.server.WebFilter".equals(name)
+                || "org.springframework.web.server.WebHandler".equals(name);
     }
 
     private static boolean assignable(Class clazz, String target) {
@@ -139,7 +244,8 @@ public class BehaviorCombinationDetector implements Detector {
         return false;
     }
 
-    private static final class ClassicProxySignals {
+    private static final class BehavioralSignals {
+        private boolean overridesEquals;
         private boolean plainMode;
         private boolean binaryMode;
         private boolean accelBuffering;
@@ -147,13 +253,22 @@ public class BehaviorCombinationDetector implements Detector {
         private boolean dataKey;
         private boolean hostKey;
         private boolean portKey;
+        private boolean proxyKeyword;
+        private boolean webReqIo;
+        private boolean webRespIo;
+        private boolean webStreamIo;
         private boolean socketForwarding;
         private boolean httpForwarding;
+        private boolean processImplClass;
+        private boolean forkAndExecMethod;
+        private boolean unsafeClassName;
+        private boolean theUnsafeField;
+        private boolean unsafeMutationMethod;
 
         private void acceptString(String value) {
             if ("application/plain".equals(value)) {
                 plainMode = true;
-            } else if ("application/octet-stream".equals(value)) {
+            } else if ("application/octet-stream".equals(value) || "text/event-stream".equals(value)) {
                 binaryMode = true;
             } else if ("X-Accel-Buffering".equals(value)) {
                 accelBuffering = true;
@@ -165,6 +280,29 @@ public class BehaviorCombinationDetector implements Detector {
                 hostKey = true;
             } else if ("p".equals(value)) {
                 portKey = true;
+            } else if ("CONNECT".equals(value) || "Transfer-Encoding".equals(value)
+                    || "chunked".equals(value) || "X-STATUS".equals(value)
+                    || "X-CMD".equals(value) || "X-TARGET".equals(value)) {
+                proxyKeyword = true;
+            } else if ("getInputStream".equals(value) || "getHeader".equals(value) || "getParameter".equals(value)) {
+                webReqIo = true;
+                updateWebStreamIo();
+            } else if ("getOutputStream".equals(value) || "setHeader".equals(value)
+                    || "flushBuffer".equals(value) || "setStatus".equals(value)) {
+                webRespIo = true;
+                updateWebStreamIo();
+            } else if ("java.lang.UNIXProcess".equals(value) || "java.lang.ProcessImpl".equals(value)) {
+                processImplClass = true;
+            } else if ("forkAndExec".equals(value)) {
+                forkAndExecMethod = true;
+            } else if ("sun.misc.Unsafe".equals(value) || "jdk.internal.misc.Unsafe".equals(value)) {
+                unsafeClassName = true;
+            } else if ("theUnsafe".equals(value)) {
+                theUnsafeField = true;
+            } else if ("objectFieldOffset".equals(value) || "putObject".equals(value)
+                    || "putObjectVolatile".equals(value) || "allocateInstance".equals(value)
+                    || "defineClass".equals(value) || "defineAnonymousClass".equals(value)) {
+                unsafeMutationMethod = true;
             }
         }
 
@@ -175,8 +313,10 @@ public class BehaviorCombinationDetector implements Detector {
                 socketForwarding = true;
                 return;
             }
-            if ("java.nio.channels.SocketChannel".equals(ownerName)
-                    && ("open".equals(methodName) || "connect".equals(methodName))) {
+            if (("java.nio.channels.SocketChannel".equals(ownerName)
+                    || "java.nio.channels.AsynchronousSocketChannel".equals(ownerName))
+                    && ("open".equals(methodName) || "connect".equals(methodName)
+                    || "read".equals(methodName) || "write".equals(methodName))) {
                 socketForwarding = true;
                 return;
             }
@@ -188,16 +328,77 @@ public class BehaviorCombinationDetector implements Detector {
                     && ("setRequestMethod".equals(methodName) || "getInputStream".equals(methodName)
                     || "getOutputStream".equals(methodName) || "getResponseCode".equals(methodName))) {
                 httpForwarding = true;
+                return;
+            }
+            if (isWebRequestOwner(ownerName)
+                    && ("getInputStream".equals(methodName) || "getReader".equals(methodName)
+                    || "getHeader".equals(methodName) || "getParameter".equals(methodName)
+                    || "getRequestURI".equals(methodName) || "getMethod".equals(methodName))) {
+                webReqIo = true;
+                updateWebStreamIo();
+            } else if (isWebResponseOwner(ownerName)
+                    && ("getOutputStream".equals(methodName) || "getWriter".equals(methodName)
+                    || "setHeader".equals(methodName) || "setStatus".equals(methodName)
+                    || "flushBuffer".equals(methodName))) {
+                webRespIo = true;
+                updateWebStreamIo();
+            } else if ("io.undertow.server.HttpServerExchange".equals(ownerName)
+                    && ("getInputStream".equals(methodName) || "getOutputStream".equals(methodName)
+                    || "getRequestHeaders".equals(methodName) || "getResponseHeaders".equals(methodName))) {
+                webReqIo = true;
+                webRespIo = true;
+                webStreamIo = true;
             }
         }
 
-        private boolean matches() {
-            return plainMode
-                    && binaryMode
-                    && accelBuffering
-                    && actionKey
-                    && (dataKey || (hostKey && portKey))
-                    && (socketForwarding || httpForwarding);
+        private void updateWebStreamIo() {
+            if (webReqIo && webRespIo) {
+                webStreamIo = true;
+            }
+        }
+
+        private static boolean isWebRequestOwner(String ownerName) {
+            return ownerName.indexOf("ServletRequest") >= 0
+                    || "org.apache.catalina.connector.Request".equals(ownerName)
+                    || "org.eclipse.jetty.server.Request".equals(ownerName);
+        }
+
+        private static boolean isWebResponseOwner(String ownerName) {
+            return ownerName.indexOf("ServletResponse") >= 0
+                    || "org.apache.catalina.connector.Response".equals(ownerName)
+                    || "org.eclipse.jetty.server.Response".equals(ownerName);
+        }
+
+        private boolean matchesSuo5Tunnel() {
+            if (!(socketForwarding || httpForwarding)) {
+                return false;
+            }
+            // Classic Suo5 v1
+            if (plainMode && binaryMode && accelBuffering && actionKey
+                    && (dataKey || (hostKey && portKey))) {
+                return true;
+            }
+            // Suo5 v2 (dropped application/plain)
+            return accelBuffering && actionKey && (dataKey || (hostKey && portKey))
+                    && (binaryMode || (dataKey && hostKey && portKey));
+        }
+
+        private boolean matchesHttpSocketProxyTunnel(boolean isWebEntry) {
+            if (!socketForwarding) {
+                return false;
+            }
+            if (webStreamIo && (accelBuffering || proxyKeyword || binaryMode || isWebEntry)) {
+                return true;
+            }
+            return isWebEntry && (accelBuffering || proxyKeyword);
+        }
+
+        private boolean matchesReflectiveForkAndExec() {
+            return processImplClass && forkAndExecMethod;
+        }
+
+        private boolean matchesReflectiveUnsafeBypass() {
+            return unsafeClassName && theUnsafeField && unsafeMutationMethod;
         }
     }
 }
